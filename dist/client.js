@@ -89,7 +89,7 @@ function apply(ctx) {
         for (const entry of change.entries) {
           if (entry.type !== "event" || entry.event.type !== "tool/call") continue;
           const call = entry.event.data;
-          if (call.name !== "tieba_context" && call.name !== "tieba_search") continue;
+          if (call.name !== "tieba_search") continue;
           let url;
           try {
             const args = JSON.parse(call.arguments);
@@ -198,7 +198,7 @@ function apply(ctx) {
             ] }),
             /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("label", { style: row, children: [
               /* @__PURE__ */ (0, import_jsx_runtime.jsx)("input", { type: "checkbox", checked: values.autoLearn, onChange: (event) => change({ autoLearn: event.target.checked }) }),
-              "\u966A\u804A\u65F6\u81EA\u52A8\u641C\u7D22\u5427\u5185\u8BDD\u9898\u5E76\u91C7\u6837\u8BED\u6C14"
+              "\u966A\u804A\u65F6\u81EA\u52A8\u4ECE\u5427\u5185\u5E16\u5B50\u91C7\u6837\u76F8\u5173\u8BA8\u8BBA"
             ] })
           ] }),
           /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", { style: row, children: [

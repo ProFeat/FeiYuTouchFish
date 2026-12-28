@@ -1,5 +1,5 @@
 import type { createTieba } from './tieba.ts'
-import { keywords, browserSearch } from './search.ts'
+import { keywords } from './search.ts'
 
 type Client = ReturnType<typeof createTieba>
 type Thread = Awaited<ReturnType<Client['list']>>[number]
@@ -141,16 +141,20 @@ export function createCorpus(client: Client) {
     if (!name || name.length > 60 || keyword.length > 80) throw new Error('Invalid forum or topic')
     const store = forums.get(name) ?? new Map<string, Sample>()
     const current = () => [...store.values()].reverse()
-    const recent = current().some(item => Date.now() - Date.parse(item.collectedAt) < 300_000)
+    const recent = current().filter(item => Date.now() - Date.parse(item.collectedAt) < 300_000)
     const previous = describe(current(), keyword)
-    if (keyword) return { bar: name, search: browserSearch(name, keyword), cached: !!store.size, ...previous }
-    if (!refresh && recent && previous.matchingThreads) return { bar: name, cached: true, ...previous }
+    if (!refresh && recent.length) {
+      const fresh = describe(recent, keyword)
+      if (fresh.matchingThreads) return { bar: name, cached: true, ...fresh }
+    }
     let received = 0
     let incomplete = 0
     try {
       const threads = (await client.list(name, 'hot')).filter(thread => !adminTitle.test(thread.title))
-      const selected = threads.filter(thread => !store.has(thread.url))
-      for (const thread of (selected.length ? selected : threads).slice(0, 3)) {
+      const matches = matcher(keyword)
+      const selected = keyword ? threads.filter(thread => matches(thread.title)) : threads.filter(thread => !store.has(thread.url))
+      if (keyword && !selected.length) return { bar: name, cached: !!store.size, warning: '列表未命中，仅有历史样本', ...previous }
+      for (const thread of (selected.length ? selected : threads).slice(0, keyword ? 2 : 3)) {
         try {
           const { data, partial } = await sample(client, thread)
           if (partial || !data.turns.length) incomplete++
@@ -161,10 +165,11 @@ export function createCorpus(client: Client) {
         } catch { incomplete++ }
       }
     } catch (error) {
+      if (keyword) return { bar: name, cached: !!store.size, warning: '列表不可用，仅有历史样本', ...previous }
       if (!store.size) throw error
       return { bar: name, cached: true, warning: 'Refresh failed. Historical samples only.', ...previous }
     }
-    if (!store.size) throw new Error('No readable text from Tieba. Do not invent forum knowledge.')
+    if (!store.size && !keyword) throw new Error('No readable text from Tieba. Do not invent forum knowledge.')
     if (!received) return { bar: name, cached: true, incomplete, warning: 'No new readable posts. Historical samples only.', ...previous }
     save(name, store)
     return { bar: name, cached: false, incomplete, ...describe(current(), keyword) }

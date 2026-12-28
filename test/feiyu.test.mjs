@@ -65,12 +65,14 @@ test('DSH registration, credential isolation, pagination and content', async con
   assert.equal(paths.length, 4)
 })
 
-test('both searches request the sidebar without credentials or Node network calls', async context => {
+test('without credentials chat stays quiet and explicit search still opens the sidebar', async context => {
   const { settings, run, chat, paths } = fixture(context)
   settings.bduss = undefined
   const data = await chat({ topic: '如何评价鸣朝？' })
-  assert.equal(data.search.status, 'sidebar_requested')
-  assert.equal(data.search.browserUrl, 'https://tieba.baidu.com/f/search/res?ie=utf-8&isnew=1&kw=%E6%98%9F%E7%A9%B9%E9%93%81%E9%81%93%E5%86%85%E9%AC%BC&qw=%E9%B8%A3%E6%BD%AE')
+  assert.equal(data.search, undefined)
+  const search = JSON.parse(await run('tieba_search', { topic: '如何评价鸣朝？' }))
+  assert.equal(search.status, 'sidebar_requested')
+  assert.equal(search.browserUrl, 'https://tieba.baidu.com/f/search/res?ie=utf-8&isnew=1&kw=%E6%98%9F%E7%A9%B9%E9%93%81%E9%81%93%E5%86%85%E9%AC%BC&qw=%E9%B8%A3%E6%BD%AE')
   assert.deepEqual(data.discussions, [])
   settings.bduss = secret
   const response = await run('tieba_search', { bar: '显卡', topic: 'A&B #1' })
@@ -84,17 +86,30 @@ test('both searches request the sidebar without credentials or Node network call
   assert.equal(globalThis.fetch.mock.callCount(), 0)
 })
 
-test('sidebar handoff requests a read and verified floors inform the next topic', async context => {
+test('topic chat samples only matching threads and a related follow-up uses no network', async context => {
   const { tools, run, chat, settings, paths } = fixture(context)
   settings.autoLearn = true
   for (const name of ['tieba_context', 'tieba_search']) {
     const args = { topic: '如何评价鸣朝' }
     const value = await run(name, args)
     const message = tools.get(name).output.render(args, value)[0].text
-    assert.match(message, /computer-use.*tieba_read_links/)
+    assert.doesNotMatch(message, /computer-use|搜索尚未完成/)
     assert.ok(message.endsWith(value))
   }
   assert.equal(tools.get('tieba_context').output.render({}, 'sample')[0].text, 'sample')
+  const guide = tools.get('tieba_context').guidance.text(['tieba_context'])
+  assert.match(guide, /禁止轮询/)
+  assert.match(guide, /第一句就表态/)
+  assert.deepEqual(paths, ['/c/f/frs/page', '/c/f/frs/page', '/c/f/pb/page', '/c/f/pb/floor'])
+  const follow = await chat({ topic: '鸣潮 流水' })
+  assert.equal(follow.cached, true)
+  assert.equal(follow.matchingThreads, 1)
+  assert.equal(follow.discussions[0].turns[0].replies[0], '才第一天啊')
+  assert.equal(paths.length, 4)
+})
+
+test('verified linked floors inform follow-ups only in the same forum and account', async context => {
+  const { run, chat, settings, paths } = fixture(context)
   const bar = settings.forum
   const url = 'https://tieba.baidu.com/p/42'
   const links = [url + '?share=test', url]
@@ -102,16 +117,16 @@ test('sidebar handoff requests a read and verified floors inform the next topic'
   await assert.rejects(run('tieba_read_links', { bar, links, titles: ['错位'] }), /标题数量/)
   await run('tieba_read_links', { bar, links, titles })
   const follow = await chat({ topic: '鸣潮 流水' })
-  assert.equal(follow.search.query, '鸣潮 流水')
+  assert.equal(follow.cached, true)
   assert.equal(follow.matchingThreads, 1)
   assert.equal(follow.discussions[0].url, url)
   assert.equal(follow.discussions[0].title, titles[0])
   assert.deepEqual(follow.discussions[0].turns.map(turn => turn.floor), [3])
-  assert.equal((await chat({ bar: '其他', topic: '鸣潮' })).matchingThreads, 0)
+  assert.equal((await chat({ bar: '其他', topic: '鸣潮' })).cached, false)
   settings.bduss = undefined
   assert.match(await run('tieba_read_links', { bar, links, titles }), /未读到正文/)
   assert.equal((await chat({ topic: '鸣潮' })).sampledThreads, 0)
-  assert.deepEqual(paths, ['/c/f/pb/page'])
+  assert.deepEqual(paths, ['/c/f/pb/page', '/c/f/frs/page', '/c/f/frs/page', '/c/f/pb/page', '/c/f/pb/floor'])
 })
 
 test('packaged client opens only live searches in the current session and reuses its tabs', () => {
@@ -154,6 +169,8 @@ test('packaged client opens only live searches in the current session and reuses
   emit(sources.one, 'tieba_search', args, 'replace')
   assert.equal(tabs.length, 0)
   emit(sources.one, 'tieba_context', args)
+  assert.equal(tabs.length, 0)
+  emit(sources.one, 'tieba_search', args)
   emit(sources.one, 'tieba_search', args)
   assert.equal(tabs.length, 1)
   assert.equal(tabs[0].kind, 'browser')
@@ -203,7 +220,7 @@ test('chat ignores moderation posts and filler and reuses only relevant history'
   const data = await chat({ bar: 'chat', topic: '鸣朝 流水 掉' })
   assert.equal(paths.length, 6)
   assert.equal(data.matchingThreads, 1)
-  assert.equal(data.search.status, 'sidebar_requested')
+  assert.equal(data.search, undefined)
   assert.equal(data.styleExamples[0].dialogue[0].floor, 3)
   assert.equal(data.styleExamples[0].dialogue[0].reply, '才第一天啊')
   assert.doesNotMatch(JSON.stringify(data.repeatedAcrossThreads), /呵呵|欢呼|支持|回复/)
@@ -223,7 +240,7 @@ test('forum chat preserves nested context, counts across threads and isolates fo
   assert.equal(unrelated.matchingThreads, 0)
   assert.deepEqual(unrelated.discussions, [])
   assert.equal(unrelated.styleExamples.length, 0)
-  assert.equal(paths.length, 6)
+  assert.deepEqual(paths.slice(6), ['/c/f/frs/page', '/c/f/frs/page'])
   assert.equal((await chat({})).bar, '星穹铁道内鬼')
   settings.bduss = undefined
   await assert.rejects(chat({ bar: 'one' }), /BDUSS/)

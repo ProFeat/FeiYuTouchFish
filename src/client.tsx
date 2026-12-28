@@ -31,7 +31,7 @@ export function apply(ctx: Context) {
 				for (const entry of change.entries) {
 					if (entry.type !== 'event' || entry.event.type !== 'tool/call') continue
 					const call = entry.event.data
-					if (call.name !== 'tieba_context' && call.name !== 'tieba_search') continue
+					if (call.name !== 'tieba_search') continue
 					let url: string
 					try {
 						const args = JSON.parse(call.arguments)
@@ -109,7 +109,7 @@ export function apply(ctx: Context) {
 				<div style={row} role="group" aria-label="回复长度">回复长度
 					{(Object.keys(lengths) as Persona['length'][]).map(key => <button key={key} type="button" style={selected(values.length === key)} aria-pressed={values.length === key} onClick={() => change({ length: key })}>{lengths[key]}</button>)}
 				</div>
-				<label style={row}><input type="checkbox" checked={values.autoLearn} onChange={event => change({ autoLearn: event.target.checked })} />陪聊时自动搜索吧内话题并采样语气</label>
+							<label style={row}><input type="checkbox" checked={values.autoLearn} onChange={event => change({ autoLearn: event.target.checked })} />陪聊时自动从吧内帖子采样相关讨论</label>
 			</fieldset>}
 			<div style={row}>
 				<button style={{ ...selected(true), opacity: disabled || !dirty.length ? 0.55 : 1 }} disabled={disabled || !dirty.length} type="submit">保存人格</button>
