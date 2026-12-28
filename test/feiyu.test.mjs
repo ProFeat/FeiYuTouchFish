@@ -9,7 +9,7 @@ import { runInNewContext } from 'node:vm'
 import { apply, Config } from '../dist/index.js'
 
 const secret = 'feiyu-test-only'
-function fixture(context) {
+function fixture(context, pages, reply = '回复 :才第一天啊') {
   const settings = { forum: '星穹铁道内鬼', enabled: true, memes: 0, length: 'long', autoLearn: false, bduss: secret }
   const tools = new Map()
   apply({ tools: { register: tool => tools.set(tool.name, tool) } },
@@ -23,7 +23,7 @@ function fixture(context) {
     const url = new URL(options.path, 'https://tieba.baidu.com')
     paths.push(url.pathname)
     const payload = {
-      '/c/f/frs/page': { thread_list: [
+      '/c/f/frs/page': { thread_list: pages?.(Number(url.searchParams.get('pn'))) ?? [
         { id: '1', title: '本吧吧规与公告：鸣潮流水话题', reply_num: 999 },
         { id: '42', title: '鸣潮畅销榜下滑', reply_num: 9 }, { id: '18', title: '其他游戏流水榜' },
       ] },
@@ -32,7 +32,7 @@ function fixture(context) {
         { id: '9', floor: 2, content: '支持 [欢呼]' },
         { id: '23', floor: 3, content: '开池第几天了 [呵呵]', sub_post_number: 2 },
       ] },
-      '/c/f/pb/floor': { subpost_list: [{ content: '[欢呼]' }, { content: '回复 :才第一天啊' }] },
+      '/c/f/pb/floor': { subpost_list: [{ content: '[欢呼]' }, { content: reply }] },
     }[url.pathname]
     assert.ok(payload)
     const response = Readable.from([JSON.stringify(payload)])
@@ -86,7 +86,7 @@ test('without credentials chat stays quiet and explicit search still opens the s
   assert.equal(globalThis.fetch.mock.callCount(), 0)
 })
 
-test('topic chat samples only matching threads and a related follow-up uses no network', async context => {
+test('topic chat separates extra style samples from evidence and reuses the cache', async context => {
   const { tools, run, chat, settings, paths } = fixture(context)
   settings.autoLearn = true
   for (const name of ['tieba_context', 'tieba_search']) {
@@ -100,12 +100,37 @@ test('topic chat samples only matching threads and a related follow-up uses no n
   const guide = tools.get('tieba_context').guidance.text(['tieba_context'])
   assert.match(guide, /禁止轮询/)
   assert.match(guide, /第一句就表态/)
-  assert.deepEqual(paths, ['/c/f/frs/page', '/c/f/frs/page', '/c/f/pb/page', '/c/f/pb/floor'])
+  assert.deepEqual(paths, [...Array(7).fill('/c/f/frs/page'), '/c/f/pb/page', '/c/f/pb/floor', '/c/f/pb/page', '/c/f/pb/floor'])
   const follow = await chat({ topic: '鸣潮 流水' })
   assert.equal(follow.cached, true)
   assert.equal(follow.matchingThreads, 1)
   assert.equal(follow.discussions[0].turns[0].replies[0], '才第一天啊')
-  assert.equal(paths.length, 4)
+  assert.equal(follow.styleExamples.length, 2)
+  assert.equal(follow.discussions.length, 1)
+  assert.equal(paths.length, 11)
+})
+
+test('topic chat ranks full matches on page seven and verifies partial titles with replies', async context => {
+  const pages = page => Array.from({ length: 15 }, (_, index) => {
+    const id = (page - 1) * 15 + index + 1
+    return { id: String(id), title: id === 100 ? '鸣朝营收' : id <= 6 ? '鸣潮卡池' : '其他话题', reply_num: 110 - id }
+  })
+  const { chat, paths } = fixture(context, pages, '这期流水有来源吗')
+  const data = await chat({ topic: '鸣潮 流水 下滑' })
+  assert.deepEqual(data.stats, { listed: 100, eligible: 100, titleMatches: 1, entityMatches: 6, selected: 5, readable: 5 })
+  assert.equal(data.discussions.length, 5)
+  assert.equal(data.discussions[0].title, '鸣朝营收')
+  assert.equal(data.discussions[1].turns[0].replies[0], '这期流水有来源吗')
+  assert.equal(paths.length, 17)
+})
+
+test('topic chat reports empty lists without claiming a cache hit', async context => {
+  const { chat, paths } = fixture(context, () => [])
+  const data = await chat({ topic: '鸣潮 流水' })
+  assert.equal(data.stats.listed, 0)
+  assert.equal(data.cached, false)
+  assert.equal(data.warning, '列表为空')
+  assert.deepEqual(paths, ['/c/f/frs/page'])
 })
 
 test('verified linked floors inform follow-ups only in the same forum and account', async context => {
@@ -126,7 +151,7 @@ test('verified linked floors inform follow-ups only in the same forum and accoun
   settings.bduss = undefined
   assert.match(await run('tieba_read_links', { bar, links, titles }), /未读到正文/)
   assert.equal((await chat({ topic: '鸣潮' })).sampledThreads, 0)
-  assert.deepEqual(paths, ['/c/f/pb/page', '/c/f/frs/page', '/c/f/frs/page', '/c/f/pb/page', '/c/f/pb/floor'])
+  assert.deepEqual(paths, ['/c/f/pb/page', ...Array(7).fill('/c/f/frs/page'), '/c/f/pb/page', '/c/f/pb/floor', '/c/f/pb/page', '/c/f/pb/floor'])
 })
 
 test('packaged client opens only live searches in the current session and reuses its tabs', () => {
@@ -239,8 +264,9 @@ test('forum chat preserves nested context, counts across threads and isolates fo
   const unrelated = await chat({ bar: 'two', topic: 'absent' })
   assert.equal(unrelated.matchingThreads, 0)
   assert.deepEqual(unrelated.discussions, [])
-  assert.equal(unrelated.styleExamples.length, 0)
-  assert.deepEqual(paths.slice(6), ['/c/f/frs/page', '/c/f/frs/page'])
+  assert.equal(unrelated.styleExamples.length, 2)
+  assert.equal(unrelated.stats.readable, 2)
+  assert.deepEqual(paths.slice(6), [...Array(7).fill('/c/f/frs/page'), '/c/f/pb/page', '/c/f/pb/floor', '/c/f/pb/page', '/c/f/pb/floor'])
   assert.equal((await chat({})).bar, '星穹铁道内鬼')
   settings.bduss = undefined
   await assert.rejects(chat({ bar: 'one' }), /BDUSS/)

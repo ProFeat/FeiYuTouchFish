@@ -83,7 +83,7 @@ function describe(samples: Sample[], topic: string) {
   const relevant = samples.filter(item => matches(item.title) ||
     item.turns.some(turn => matches([item.title, turn.text, ...turn.replies].join(' '))))
   const styleExamples = []
-  for (const item of topic && relevant.length ? relevant : samples) {
+  for (const item of new Set([...relevant, ...samples])) {
     const dialogue = exchanges(item, matches)
     if (dialogue.length) styleExamples.push({ url: item.url, dialogue })
     if (styleExamples.length === 5) break
@@ -93,7 +93,7 @@ function describe(samples: Sample[], topic: string) {
     repeatedAcrossThreads: [...phrases].filter(([, total]) => total > 1).sort((left, right) => right[1] - left[1]).slice(0, 10),
     styleExamples,
     matchingThreads: relevant.length,
-    discussions: relevant.slice(0, 4).map(item => ({ ...item, turns: item.turns.slice().sort((left, right) =>
+    discussions: relevant.slice(0, 5).map(item => ({ ...item, turns: item.turns.slice().sort((left, right) =>
       Number(matches([item.title, right.text, ...right.replies].join(' '))) - Number(matches([item.title, left.text, ...left.replies].join(' '))),
     ).slice(0, 5).sort((left, right) => left.floor - right.floor) })),
   }
@@ -147,32 +147,52 @@ export function createCorpus(client: Client) {
       const fresh = describe(recent, keyword)
       if (fresh.matchingThreads) return { bar: name, cached: true, ...fresh }
     }
-    let received = 0
+    const received: Sample[] = []
     let incomplete = 0
+    const stats = { listed: 0, eligible: 0, titleMatches: 0, entityMatches: 0, selected: 0, readable: 0 }
     try {
-      const threads = (await client.list(name, 'hot')).filter(thread => !adminTitle.test(thread.title))
+      const listed = await client.list(name, 'hot', '', keyword ? 100 : 30)
+      const threads = listed.filter(thread => !adminTitle.test(thread.title))
+      stats.listed = listed.length
+      stats.eligible = threads.length
       const matches = matcher(keyword)
-      const selected = keyword ? threads.filter(thread => matches(thread.title)) : threads.filter(thread => !store.has(thread.url))
-      if (keyword && !selected.length) return { bar: name, cached: !!store.size, warning: '列表未命中，仅有历史样本', ...previous }
-      for (const thread of (selected.length ? selected : threads).slice(0, keyword ? 2 : 3)) {
+      const entity = matcher(keyword.split(' ')[0] ?? '')
+      const exact = keyword ? threads.filter(thread => matches(thread.title)) : []
+      const related = keyword ? threads.filter(thread => entity(thread.title) && !matches(thread.title)) : []
+      stats.titleMatches = exact.length
+      stats.entityMatches = related.length
+      const unseen = threads.filter(thread => !store.has(thread.url))
+      const hot = unseen.length ? unseen : threads
+      const selected = keyword ? [...exact, ...related].slice(0, 5) : hot.slice(0, 5)
+      if (keyword && selected.length < 3) {
+        const extras = [...new Set([...hot, ...threads])].filter(thread => !selected.includes(thread))
+        selected.push(...extras.slice(0, 3 - selected.length))
+      }
+      stats.selected = selected.length
+      for (const thread of selected) {
         try {
           const { data, partial } = await sample(client, thread)
           if (partial || !data.turns.length) incomplete++
           if (!data.turns.length) continue
-          received++
-          store.delete(data.url)
-          store.set(data.url, data)
+          received.push(data)
         } catch { incomplete++ }
       }
     } catch (error) {
-      if (keyword) return { bar: name, cached: !!store.size, warning: '列表不可用，仅有历史样本', ...previous }
+      if (keyword) return { bar: name, cached: !!store.size, stats, warning: '列表请求失败，未取得新样本', ...previous }
       if (!store.size) throw error
       return { bar: name, cached: true, warning: 'Refresh failed. Historical samples only.', ...previous }
     }
-    if (!store.size && !keyword) throw new Error('No readable text from Tieba. Do not invent forum knowledge.')
-    if (!received) return { bar: name, cached: true, incomplete, warning: 'No new readable posts. Historical samples only.', ...previous }
+    if (!received.length && !store.size && !keyword) throw new Error('No readable text from Tieba. Do not invent forum knowledge.')
+    if (!received.length) return { bar: name, cached: !!store.size, stats, incomplete, warning: !stats.listed ? '列表为空' : !stats.eligible ? '过滤后无候选帖' : '未读到有效对话', ...previous }
+    for (const data of received.reverse()) {
+      store.delete(data.url)
+      store.set(data.url, data)
+    }
     save(name, store)
-    return { bar: name, cached: false, incomplete, ...describe(current(), keyword) }
+    stats.readable = received.length
+    const data = describe(current(), keyword)
+    const warning = keyword && !data.matchingThreads ? '未找到相关讨论，语气样本不能作为话题依据' : undefined
+    return { bar: name, cached: false, stats, incomplete, warning, ...data }
   }
   return { lookup, remember }
 }

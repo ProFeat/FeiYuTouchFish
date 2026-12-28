@@ -256,11 +256,11 @@ function createTieba(secret, api = tiebaService_exports) {
     return `BDUSS=${value}`;
   }
   return {
-    async list(bar, sort = "latest", keyword = "") {
+    async list(bar, sort = "latest", keyword = "", limit = 30) {
       const name = bar.trim();
       if (!name || name.length > 60 || !["latest", "hot"].includes(sort)) throw new Error("Invalid forum or sort");
       const cookie = credential();
-      const threads = await api.fetchThreads(name, cookie, 30, 2, sort);
+      const threads = await api.fetchThreads(name, cookie, limit, Math.ceil(limit / 15), sort);
       return threads.filter((thread) => thread.title.includes(keyword.trim())).map((thread) => ({
         ...thread,
         url: `https://tieba.baidu.com/p/${id(thread.tid)}`
@@ -350,7 +350,7 @@ function describe(samples, topic) {
   const matches = matcher(topic);
   const relevant = samples.filter((item) => matches(item.title) || item.turns.some((turn) => matches([item.title, turn.text, ...turn.replies].join(" "))));
   const styleExamples = [];
-  for (const item of topic && relevant.length ? relevant : samples) {
+  for (const item of /* @__PURE__ */ new Set([...relevant, ...samples])) {
     const dialogue = exchanges(item, matches);
     if (dialogue.length) styleExamples.push({ url: item.url, dialogue });
     if (styleExamples.length === 5) break;
@@ -361,7 +361,7 @@ function describe(samples, topic) {
     repeatedAcrossThreads: [...phrases].filter(([, total]) => total > 1).sort((left, right) => right[1] - left[1]).slice(0, 10),
     styleExamples,
     matchingThreads: relevant.length,
-    discussions: relevant.slice(0, 4).map((item) => ({ ...item, turns: item.turns.slice().sort(
+    discussions: relevant.slice(0, 5).map((item) => ({ ...item, turns: item.turns.slice().sort(
       (left, right) => Number(matches([item.title, right.text, ...right.replies].join(" "))) - Number(matches([item.title, left.text, ...left.replies].join(" ")))
     ).slice(0, 5).sort((left, right) => left.floor - right.floor) }))
   };
@@ -412,34 +412,54 @@ function createCorpus(client) {
       const fresh = describe(recent, keyword);
       if (fresh.matchingThreads) return { bar: name, cached: true, ...fresh };
     }
-    let received = 0;
+    const received = [];
     let incomplete = 0;
+    const stats = { listed: 0, eligible: 0, titleMatches: 0, entityMatches: 0, selected: 0, readable: 0 };
     try {
-      const threads = (await client.list(name, "hot")).filter((thread) => !adminTitle.test(thread.title));
+      const listed = await client.list(name, "hot", "", keyword ? 100 : 30);
+      const threads = listed.filter((thread) => !adminTitle.test(thread.title));
+      stats.listed = listed.length;
+      stats.eligible = threads.length;
       const matches = matcher(keyword);
-      const selected = keyword ? threads.filter((thread) => matches(thread.title)) : threads.filter((thread) => !store.has(thread.url));
-      if (keyword && !selected.length) return { bar: name, cached: !!store.size, warning: "\u5217\u8868\u672A\u547D\u4E2D\uFF0C\u4EC5\u6709\u5386\u53F2\u6837\u672C", ...previous };
-      for (const thread of (selected.length ? selected : threads).slice(0, keyword ? 2 : 3)) {
+      const entity = matcher(keyword.split(" ")[0] ?? "");
+      const exact = keyword ? threads.filter((thread) => matches(thread.title)) : [];
+      const related = keyword ? threads.filter((thread) => entity(thread.title) && !matches(thread.title)) : [];
+      stats.titleMatches = exact.length;
+      stats.entityMatches = related.length;
+      const unseen = threads.filter((thread) => !store.has(thread.url));
+      const hot = unseen.length ? unseen : threads;
+      const selected = keyword ? [...exact, ...related].slice(0, 5) : hot.slice(0, 5);
+      if (keyword && selected.length < 3) {
+        const extras = [.../* @__PURE__ */ new Set([...hot, ...threads])].filter((thread) => !selected.includes(thread));
+        selected.push(...extras.slice(0, 3 - selected.length));
+      }
+      stats.selected = selected.length;
+      for (const thread of selected) {
         try {
-          const { data, partial } = await sample(client, thread);
-          if (partial || !data.turns.length) incomplete++;
-          if (!data.turns.length) continue;
-          received++;
-          store.delete(data.url);
-          store.set(data.url, data);
+          const { data: data2, partial } = await sample(client, thread);
+          if (partial || !data2.turns.length) incomplete++;
+          if (!data2.turns.length) continue;
+          received.push(data2);
         } catch {
           incomplete++;
         }
       }
     } catch (error) {
-      if (keyword) return { bar: name, cached: !!store.size, warning: "\u5217\u8868\u4E0D\u53EF\u7528\uFF0C\u4EC5\u6709\u5386\u53F2\u6837\u672C", ...previous };
+      if (keyword) return { bar: name, cached: !!store.size, stats, warning: "\u5217\u8868\u8BF7\u6C42\u5931\u8D25\uFF0C\u672A\u53D6\u5F97\u65B0\u6837\u672C", ...previous };
       if (!store.size) throw error;
       return { bar: name, cached: true, warning: "Refresh failed. Historical samples only.", ...previous };
     }
-    if (!store.size && !keyword) throw new Error("No readable text from Tieba. Do not invent forum knowledge.");
-    if (!received) return { bar: name, cached: true, incomplete, warning: "No new readable posts. Historical samples only.", ...previous };
+    if (!received.length && !store.size && !keyword) throw new Error("No readable text from Tieba. Do not invent forum knowledge.");
+    if (!received.length) return { bar: name, cached: !!store.size, stats, incomplete, warning: !stats.listed ? "\u5217\u8868\u4E3A\u7A7A" : !stats.eligible ? "\u8FC7\u6EE4\u540E\u65E0\u5019\u9009\u5E16" : "\u672A\u8BFB\u5230\u6709\u6548\u5BF9\u8BDD", ...previous };
+    for (const data2 of received.reverse()) {
+      store.delete(data2.url);
+      store.set(data2.url, data2);
+    }
     save(name, store);
-    return { bar: name, cached: false, incomplete, ...describe(current(), keyword) };
+    stats.readable = received.length;
+    const data = describe(current(), keyword);
+    const warning = keyword && !data.matchingThreads ? "\u672A\u627E\u5230\u76F8\u5173\u8BA8\u8BBA\uFF0C\u8BED\u6C14\u6837\u672C\u4E0D\u80FD\u4F5C\u4E3A\u8BDD\u9898\u4F9D\u636E" : void 0;
+    return { bar: name, cached: false, stats, incomplete, warning, ...data };
   }
   return { lookup, remember };
 }

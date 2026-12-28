@@ -20,11 +20,11 @@ export function createTieba(secret: () => string, api = service) {
   }
 
   return {
-    async list(bar: string, sort: service.ThreadSortMode = 'latest', keyword = '') {
+    async list(bar: string, sort: service.ThreadSortMode = 'latest', keyword = '', limit: 30 | 100 = 30) {
       const name = bar.trim()
       if (!name || name.length > 60 || !['latest', 'hot'].includes(sort)) throw new Error('Invalid forum or sort')
       const cookie = credential()
-      const threads = await api.fetchThreads(name, cookie, 30, 2, sort)
+      const threads = await api.fetchThreads(name, cookie, limit, Math.ceil(limit / 15), sort)
       return threads.filter(thread => thread.title.includes(keyword.trim())).map(thread => ({
         ...thread, url: `https://tieba.baidu.com/p/${id(thread.tid)}`,
       }))
