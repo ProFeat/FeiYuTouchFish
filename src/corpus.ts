@@ -116,7 +116,26 @@ function matcher(topic: string) {
 
 export function createCorpus(client: Client) {
   const forums = new Map<string, Map<string, Sample>>()
-  return async (bar: string, topic = '', refresh = false) => {
+  function save(name: string, store: Map<string, Sample>) {
+    while (store.size > 100) store.delete(store.keys().next().value!)
+    forums.set(name, store)
+    if (forums.size > 10) forums.delete(forums.keys().next().value!)
+  }
+  function remember(bar: string, title: string, url: string, posts: { floor: number, text: string }[]) {
+    const name = bar.trim()
+    const heading = clean(title)
+    if (!name || name.length > 60 || !heading || adminTitle.test(heading)) return
+    const turns = posts.map(post => ({ floor: post.floor, text: clean(post.text), replies: [] as string[] }))
+      .filter(turn => conversational(turn.text))
+    if (!turns.length) return
+    const store = forums.get(name) ?? new Map<string, Sample>()
+    const existing = store.get(url)
+    if (existing?.turns.some(turn => turn.replies.length)) return
+    store.delete(url)
+    store.set(url, { title: heading, url, collectedAt: new Date().toISOString(), turns })
+    save(name, store)
+  }
+  async function lookup(bar: string, topic = '', refresh = false) {
     const name = bar.trim()
     const keyword = keywords(topic)
     if (!name || name.length > 60 || keyword.length > 80) throw new Error('Invalid forum or topic')
@@ -147,9 +166,8 @@ export function createCorpus(client: Client) {
     }
     if (!store.size) throw new Error('No readable text from Tieba. Do not invent forum knowledge.')
     if (!received) return { bar: name, cached: true, incomplete, warning: 'No new readable posts. Historical samples only.', ...previous }
-    while (store.size > 100) store.delete(store.keys().next().value!)
-    if (store.size) forums.set(name, store)
-    if (forums.size > 10) forums.delete(forums.keys().next().value!)
+    save(name, store)
     return { bar: name, cached: false, incomplete, ...describe(current(), keyword) }
   }
+  return { lookup, remember }
 }

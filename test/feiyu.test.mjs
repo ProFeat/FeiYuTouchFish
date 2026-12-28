@@ -84,6 +84,36 @@ test('both searches request the sidebar without credentials or Node network call
   assert.equal(globalThis.fetch.mock.callCount(), 0)
 })
 
+test('sidebar handoff requests a read and verified floors inform the next topic', async context => {
+  const { tools, run, chat, settings, paths } = fixture(context)
+  settings.autoLearn = true
+  for (const name of ['tieba_context', 'tieba_search']) {
+    const args = { topic: '如何评价鸣朝' }
+    const value = await run(name, args)
+    const message = tools.get(name).output.render(args, value)[0].text
+    assert.match(message, /computer-use.*tieba_read_links/)
+    assert.ok(message.endsWith(value))
+  }
+  assert.equal(tools.get('tieba_context').output.render({}, 'sample')[0].text, 'sample')
+  const bar = settings.forum
+  const url = 'https://tieba.baidu.com/p/42'
+  const links = [url + '?share=test', url]
+  const titles = ['鸣潮畅销榜下滑', '重复结果']
+  await assert.rejects(run('tieba_read_links', { bar, links, titles: ['错位'] }), /标题数量/)
+  await run('tieba_read_links', { bar, links, titles })
+  const follow = await chat({ topic: '鸣潮 流水' })
+  assert.equal(follow.search.query, '鸣潮 流水')
+  assert.equal(follow.matchingThreads, 1)
+  assert.equal(follow.discussions[0].url, url)
+  assert.equal(follow.discussions[0].title, titles[0])
+  assert.deepEqual(follow.discussions[0].turns.map(turn => turn.floor), [3])
+  assert.equal((await chat({ bar: '其他', topic: '鸣潮' })).matchingThreads, 0)
+  settings.bduss = undefined
+  assert.match(await run('tieba_read_links', { bar, links, titles }), /未读到正文/)
+  assert.equal((await chat({ topic: '鸣潮' })).sampledThreads, 0)
+  assert.deepEqual(paths, ['/c/f/pb/page'])
+})
+
 test('packaged client opens only live searches in the current session and reuses its tabs', () => {
   let plugin
   const loader = { load({ factory }) { plugin = factory(() => ({})) } }
