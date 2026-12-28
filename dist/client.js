@@ -25,6 +25,26 @@ __export(client_exports, {
   inject: () => inject
 });
 module.exports = __toCommonJS(client_exports);
+
+// src/search.ts
+function keywords(topic) {
+  const text = topic.trim().replace(/^(?:如何评价|怎么看待|怎么看|聊聊|搜一下|查一下)\s*/u, "").replace(/[？?！!。]+$/u, "");
+  return text.replace(/鸣朝/gu, "\u9E23\u6F6E").replace(/^(?:评价一下|评价|点评)\s+|\s+(?:评价|点评|怎么看|怎么样|如何评价)$/gu, "").replace(/(流水榜|流水|畅销榜|榜单|强度|卡池|配队|剧情)\s*(?:下滑|下降|上涨|暴跌|掉了?|如何|怎么样)?$/u, " $1").trim().replace(/\s+/gu, " ") || topic.trim();
+}
+var origin = "https://tieba.baidu.com";
+function searchUrl(bar, query) {
+  const url = new URL("/f/search/res", origin);
+  url.search = new URLSearchParams({ ie: "utf-8", isnew: "1", kw: bar.trim(), qw: query.trim() }).toString();
+  return url.href;
+}
+function browserSearch(forum, topic) {
+  const bar = forum.trim();
+  const query = keywords(topic);
+  if (!bar || bar.length > 60 || !query || query.length > 80) throw new Error("Invalid forum or topic");
+  return { status: "sidebar_requested", bar, query, browserUrl: searchUrl(bar, query) };
+}
+
+// src/client.tsx
 var import_react = require("react");
 
 // src/persona.ts
@@ -51,6 +71,55 @@ var import_jsx_runtime = require("react/jsx-runtime");
 var inject = ["slots", "configForms"];
 function apply(ctx) {
   const form = ctx.configForms.get("feiyu");
+  ctx.inject(["sessions", "sidebarRight", "sidebarRightTabs"], (scope) => {
+    const sidebar = scope.sidebarRight;
+    const tabs = /* @__PURE__ */ new Map();
+    let detach;
+    function bind() {
+      detach?.();
+      detach = void 0;
+      const sessionId = sidebar.mounted.getSnapshot();
+      if (!sessionId) return;
+      const source = scope.sessions.binding(sessionId)?.eventSource;
+      if (!source) return;
+      detach = source.subscribe(() => {
+        if (sidebar.mounted.getSnapshot() !== sessionId || scope.sessions.binding(sessionId)?.eventSource !== source) return;
+        const { change } = source.getSnapshot();
+        if (change.kind !== "append" || !scope.sidebarRightTabs.get("browser")) return;
+        for (const entry of change.entries) {
+          if (entry.type !== "event" || entry.event.type !== "tool/call") continue;
+          const call = entry.event.data;
+          if (call.name !== "tieba_context" && call.name !== "tieba_search") continue;
+          let url;
+          try {
+            const args = JSON.parse(call.arguments);
+            const bar = args.bar ?? form.getSnapshot().value?.forum ?? defaults.forum;
+            url = browserSearch(bar, args.topic).browserUrl;
+          } catch {
+            continue;
+          }
+          const key = `${sessionId}:${url}`;
+          const existing = tabs.get(key);
+          const openTabs = sidebar.openTabs.getSnapshot();
+          if (existing && openTabs.some((tab) => tab.sessionId === sessionId && tab.tabId === existing)) {
+            sidebar.dockIn(sessionId, existing, true);
+            continue;
+          }
+          const tabId = sidebar.openTabIn(sessionId, "browser", { params: { url } });
+          if (tabId) tabs.set(key, tabId);
+          if (tabs.size > 32) tabs.delete(tabs.keys().next().value);
+        }
+      });
+    }
+    scope.effect(() => {
+      bind();
+      const stop = sidebar.mounted.subscribe(bind);
+      return () => {
+        stop();
+        detach?.();
+      };
+    });
+  });
   const button = { padding: "7px 14px", borderRadius: 6, border: "1px solid #8886", cursor: "pointer", font: "inherit" };
   const accent = "var(--dsw-alias-link, #1465cc)";
   const toneKeys = Object.keys(tones);

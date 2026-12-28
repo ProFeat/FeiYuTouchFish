@@ -1,4 +1,8 @@
 import type { Context } from '@deepseek-ai/cordis'
+import type {} from '@deepseek-ai/dsh-api-session-controller/client'
+import type {} from '@deepseek-ai/dsh-client-ui-sidebar-right/client'
+import type {} from '@deepseek-ai/dsh-client-ui-sidebar-browser/client'
+import { browserSearch } from './search.ts'
 import type {} from '@deepseek-ai/dsh-client-ui-renderer/client'
 import type {} from '@deepseek-ai/dsh-client-ui-plugin-manager/client'
 import type {} from '@deepseek-ai/dsh-client-ui-settings/client'
@@ -9,6 +13,50 @@ export const inject = ['slots', 'configForms']
 
 export function apply(ctx: Context) {
 	const form = ctx.configForms.get<Persona>('feiyu')
+	ctx.inject(['sessions', 'sidebarRight', 'sidebarRightTabs'], scope => {
+		const sidebar = scope.sidebarRight
+		const tabs = new Map<string, NonNullable<ReturnType<typeof sidebar.openTabIn>>>()
+		let detach: (() => void) | undefined
+		function bind() {
+			detach?.()
+			detach = undefined
+			const sessionId = sidebar.mounted.getSnapshot()
+			if (!sessionId) return
+			const source = scope.sessions.binding(sessionId)?.eventSource
+			if (!source) return
+			detach = source.subscribe(() => {
+				if (sidebar.mounted.getSnapshot() !== sessionId || scope.sessions.binding(sessionId)?.eventSource !== source) return
+				const { change } = source.getSnapshot()
+				if (change.kind !== 'append' || !scope.sidebarRightTabs.get('browser')) return
+				for (const entry of change.entries) {
+					if (entry.type !== 'event' || entry.event.type !== 'tool/call') continue
+					const call = entry.event.data
+					if (call.name !== 'tieba_context' && call.name !== 'tieba_search') continue
+					let url: string
+					try {
+						const args = JSON.parse(call.arguments)
+						const bar = args.bar ?? form.getSnapshot().value?.forum ?? defaults.forum
+						url = browserSearch(bar, args.topic).browserUrl
+					} catch { continue }
+					const key = `${sessionId}:${url}`
+					const existing = tabs.get(key)
+					const openTabs: readonly { sessionId: string, tabId: string }[] = sidebar.openTabs.getSnapshot()
+					if (existing && openTabs.some(tab => tab.sessionId === sessionId && tab.tabId === existing)) {
+						sidebar.dockIn(sessionId, existing, true)
+						continue
+					}
+					const tabId = sidebar.openTabIn(sessionId, 'browser', { params: { url } })
+					if (tabId) tabs.set(key, tabId)
+					if (tabs.size > 32) tabs.delete(tabs.keys().next().value!)
+				}
+			})
+		}
+		scope.effect(() => {
+			bind()
+			const stop = sidebar.mounted.subscribe(bind)
+			return () => { stop(); detach?.() }
+		})
+	})
 	const button = { padding: '7px 14px', borderRadius: 6, border: '1px solid #8886', cursor: 'pointer', font: 'inherit' }
 	const accent = 'var(--dsw-alias-link, #1465cc)'
 	const toneKeys = Object.keys(tones) as (keyof typeof tones)[]
