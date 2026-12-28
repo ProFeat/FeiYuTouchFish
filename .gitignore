@@ -1,6 +1,7 @@
 node_modules/
 dist/*
 !dist/index.js
+!dist/client.js
 !dist/icon.webp
 *.tgz
 .env*
