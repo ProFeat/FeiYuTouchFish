@@ -5,7 +5,12 @@
   "private": true,
   "type": "module",
   "main": "./dist/index.js",
-  "files": ["dist"],
+  "files": ["dist/index.js", "cordis.patch.yml"],
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  },
   "scripts": {
     "build": "tsc --noEmit && esbuild src/index.ts --platform=node --format=esm --packages=external --outfile=dist/index.js --bundle",
     "test": "npm run build && node --test test/*.test.mjs",
