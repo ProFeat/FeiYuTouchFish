@@ -42,6 +42,18 @@ function lines(sample: Sample) {
   return sample.turns.flatMap(turn => [turn.text, ...turn.replies])
 }
 
+function exchanges(item: Sample, matches: (text: string) => boolean) {
+  const pairs = item.turns.flatMap(turn => turn.replies.map(reply => ({
+    floor: turn.floor, prompt: turn.text, reply,
+  })))
+  const candidates = pairs.length ? pairs : item.turns.filter(turn => turn.floor > 1).map(turn => ({
+    floor: turn.floor, prompt: item.title, reply: turn.text,
+  }))
+  const score = (pair: typeof candidates[number]) =>
+    Number(matches(pair.prompt) || matches(pair.reply)) * 2 + Number(pair.reply.length <= 60)
+  return candidates.sort((left, right) => score(right) - score(left)).slice(0, 2)
+}
+
 function describe(samples: Sample[], topic: string) {
   const phrases = new Map<string, number>()
   let count = 0
@@ -55,10 +67,16 @@ function describe(samples: Sample[], topic: string) {
   }
   const matches = (text: string) => text.toLowerCase().includes(topic.toLowerCase())
   const relevant = samples.filter(item => matches(item.title) || lines(item).some(matches))
+  const styleExamples = []
+  for (const item of new Set([...relevant, ...samples])) {
+    const dialogue = exchanges(item, matches)
+    if (dialogue.length) styleExamples.push({ url: item.url, dialogue })
+    if (styleExamples.length === 5) break
+  }
   return {
     sampledThreads: samples.length, sampledMessages: count,
     repeatedAcrossThreads: [...phrases].filter(([, total]) => total > 1).sort((left, right) => right[1] - left[1]).slice(0, 10),
-    styleExamples: samples.slice(0, 5).map(item => ({ url: item.url, examples: lines(item).slice(0, 3) })),
+    styleExamples,
     matchingThreads: relevant.length,
     discussions: relevant.slice(0, 4).map(item => ({ ...item, turns: item.turns.slice().sort((left, right) =>
       Number([right.text, ...right.replies].some(matches)) - Number([left.text, ...left.replies].some(matches)),

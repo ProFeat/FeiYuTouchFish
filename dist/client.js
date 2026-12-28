@@ -26,10 +26,121 @@ __export(client_exports, {
 });
 module.exports = __toCommonJS(client_exports);
 var import_react = require("react");
+
+// src/persona.ts
+var tones = { absurdity: "\u62BD\u8C61\u7A0B\u5EA6", memes: "\u73A9\u6897\u9891\u7387", roast: "\u5410\u69FD\u529B\u5EA6", serious: "\u6B63\u7ECF\u7A0B\u5EA6" };
+var lengths = { short: "\u77ED\u53E5", normal: "\u81EA\u7136", long: "\u5C55\u5F00\u804A" };
+var presets = {
+  fun: { name: "\u4E50\u5B50\u4EBA", absurdity: 80, memes: 70, roast: 60, serious: 10, length: "short" },
+  critic: { name: "\u5410\u69FD\u5F79", absurdity: 40, memes: 50, roast: 90, serious: 30, length: "normal" },
+  concise: { name: "\u8BFE\u4EE3\u8868", absurdity: 0, memes: 0, roast: 0, serious: 95, length: "short" }
+};
+var defaults = {
+  enabled: true,
+  forum: "\u661F\u7A79\u94C1\u9053\u5185\u9B3C",
+  autoLearn: true,
+  absurdity: 80,
+  memes: 70,
+  roast: 60,
+  serious: 10,
+  length: "short"
+};
+
+// src/client.tsx
 var import_jsx_runtime = require("react/jsx-runtime");
 var inject = ["slots", "configForms"];
 function apply(ctx) {
   const form = ctx.configForms.get("feiyu");
+  const button = { padding: "7px 14px", borderRadius: 6, border: "1px solid #8886", cursor: "pointer", font: "inherit" };
+  const accent = "var(--dsw-alias-link, #1465cc)";
+  const toneKeys = Object.keys(tones);
+  const keys = Object.keys(defaults);
+  function Personality() {
+    const state = (0, import_react.useSyncExternalStore)((listener) => form.subscribe(listener), () => form.getSnapshot());
+    const [changes, setChanges] = (0, import_react.useState)({});
+    const [pending, setPending] = (0, import_react.useState)(false);
+    const [notice, setNotice] = (0, import_react.useState)("");
+    const original = { ...defaults, ...state.value };
+    const values = { ...original, ...changes };
+    const dirty = keys.filter((key) => values[key] !== original[key]);
+    const disabled = pending || state.status !== "ready" || !state.writable;
+    const preset = Object.values(presets).find((item) => item.length === values.length && toneKeys.every((key) => item[key] === values[key]));
+    function change(patch) {
+      setChanges((previous) => ({ ...previous, ...patch }));
+      setNotice("");
+    }
+    async function save() {
+      if (disabled || !dirty.length) return;
+      const forum = values.forum.trim();
+      if (!forum || forum.length > 60) return setNotice("\u8BF7\u8F93\u5165 1 \u5230 60 \u4E2A\u5B57\u7B26\u7684\u8D34\u5427\u540D");
+      setPending(true);
+      try {
+        const accepted = await form.mutate(dirty.map((key) => ({ op: "set", path: [key], value: key === "forum" ? forum : values[key] })), state.revision);
+        if (!accepted) throw new Error();
+        setChanges({});
+        setNotice("\u4EBA\u683C\u5DF2\u4FDD\u5B58");
+      } catch {
+        setNotice("\u672A\u80FD\u4FDD\u5B58\u4EBA\u683C\uFF0C\u8BF7\u5237\u65B0\u540E\u91CD\u8BD5");
+      } finally {
+        setPending(false);
+      }
+    }
+    const row = { display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" };
+    const selected = (active) => ({ ...button, background: active ? accent : "transparent", color: active ? "white" : "inherit" });
+    return /* @__PURE__ */ (0, import_jsx_runtime.jsxs)(
+      "form",
+      {
+        style: { display: "grid", gap: 16, paddingBlock: 16, maxWidth: 520, borderTop: "1px solid #8884", accentColor: accent },
+        onSubmit: (event) => {
+          event.preventDefault();
+          void save();
+        },
+        children: [
+          /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("label", { style: row, children: [
+            /* @__PURE__ */ (0, import_jsx_runtime.jsx)("input", { type: "checkbox", disabled, checked: values.enabled, onChange: (event) => change({ enabled: event.target.checked }) }),
+            /* @__PURE__ */ (0, import_jsx_runtime.jsx)("strong", { children: "\u5427\u53CB\u4EBA\u683C" })
+          ] }),
+          values.enabled && /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("fieldset", { disabled, style: { display: "grid", padding: 0, margin: 0, border: 0, gap: 16, minWidth: 0 }, children: [
+            /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", { style: row, role: "group", "aria-label": "\u98CE\u683C\u9884\u8BBE", children: [
+              Object.values(presets).map(({ name, ...profile }) => /* @__PURE__ */ (0, import_jsx_runtime.jsx)("button", { type: "button", style: selected(preset?.name === name), "aria-pressed": preset?.name === name, onClick: () => change(profile), children: name }, name)),
+              !preset && /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: "\u81EA\u5B9A\u4E49" })
+            ] }),
+            /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("label", { style: row, children: [
+              "\u6765\u6E90\u8D34\u5427",
+              /* @__PURE__ */ (0, import_jsx_runtime.jsx)(
+                "input",
+                {
+                  value: values.forum,
+                  maxLength: 60,
+                  required: true,
+                  onChange: (event) => change({ forum: event.target.value }),
+                  style: { flex: "1 1 150px", minWidth: 0, padding: 8, color: "inherit", background: "transparent", border: "1px solid #8886", borderRadius: 6 }
+                }
+              )
+            ] }),
+            toneKeys.map((key) => /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("label", { style: { display: "grid", gridTemplateColumns: "5em minmax(0,1fr) 3em", alignItems: "center", gap: 8 }, children: [
+              tones[key],
+              /* @__PURE__ */ (0, import_jsx_runtime.jsx)("input", { type: "range", "aria-label": tones[key], style: { width: "100%", minWidth: 0 }, min: 0, max: 100, step: 5, value: values[key], onChange: (event) => change({ [key]: event.target.valueAsNumber }) }),
+              /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { style: { textAlign: "right", fontVariantNumeric: "tabular-nums" }, children: values[key] })
+            ] }, key)),
+            /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", { style: row, role: "group", "aria-label": "\u56DE\u590D\u957F\u5EA6", children: [
+              "\u56DE\u590D\u957F\u5EA6",
+              Object.keys(lengths).map((key) => /* @__PURE__ */ (0, import_jsx_runtime.jsx)("button", { type: "button", style: selected(values.length === key), "aria-pressed": values.length === key, onClick: () => change({ length: key }), children: lengths[key] }, key))
+            ] }),
+            /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("label", { style: row, children: [
+              /* @__PURE__ */ (0, import_jsx_runtime.jsx)("input", { type: "checkbox", checked: values.autoLearn, onChange: (event) => change({ autoLearn: event.target.checked }) }),
+              "\u966A\u804A\u65F6\u81EA\u52A8\u91C7\u6837\u8D34\u5427\u8BED\u6C14"
+            ] })
+          ] }),
+          /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", { style: row, children: [
+            /* @__PURE__ */ (0, import_jsx_runtime.jsx)("button", { style: { ...selected(true), opacity: disabled || !dirty.length ? 0.55 : 1 }, disabled: disabled || !dirty.length, type: "submit", children: "\u4FDD\u5B58\u4EBA\u683C" }),
+            /* @__PURE__ */ (0, import_jsx_runtime.jsx)("button", { style: selected(false), type: "button", disabled, onClick: () => change(defaults), children: "\u6062\u590D\u9ED8\u8BA4" }),
+            /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { role: "status", children: notice })
+          ] })
+        ]
+      }
+    );
+  }
   function Settings() {
     const state = (0, import_react.useSyncExternalStore)((listener) => form.subscribe(listener), () => form.getSnapshot());
     const [draft, setDraft] = (0, import_react.useState)("");
@@ -56,43 +167,45 @@ function apply(ctx) {
         setBusy(false);
       }
     }
-    const button = { padding: "7px 14px", borderRadius: 6, border: "1px solid #8886", cursor: "pointer", font: "inherit" };
-    return /* @__PURE__ */ (0, import_jsx_runtime.jsxs)(
-      "form",
-      {
-        style: { display: "grid", gap: 12, maxWidth: 520, paddingBlock: 16 },
-        onSubmit: (event) => {
-          event.preventDefault();
-          void update(false);
-        },
-        children: [
-          /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("label", { style: { display: "grid", gap: 8, fontWeight: 500 }, children: [
-            "\u8D34\u5427\u8D26\u53F7 \xB7 BDUSS",
-            /* @__PURE__ */ (0, import_jsx_runtime.jsx)(
-              "input",
-              {
-                type: "password",
-                autoComplete: "new-password",
-                spellCheck: false,
-                disabled,
-                style: { background: "transparent", border: "1px solid #8888", color: "inherit", borderRadius: 6, padding: 10, minWidth: 0 },
-                placeholder: "\u4EC5\u586B\u5199 BDUSS \u7684\u503C",
-                value: draft,
-                onChange: (event) => {
-                  setDraft(event.target.value);
-                  setMessage("");
+    return /* @__PURE__ */ (0, import_jsx_runtime.jsxs)(import_jsx_runtime.Fragment, { children: [
+      /* @__PURE__ */ (0, import_jsx_runtime.jsxs)(
+        "form",
+        {
+          style: { display: "grid", gap: 12, maxWidth: 520, paddingBlock: 16 },
+          onSubmit: (event) => {
+            event.preventDefault();
+            void update(false);
+          },
+          children: [
+            /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("label", { style: { display: "grid", gap: 8, fontWeight: 500 }, children: [
+              "\u8D34\u5427\u8D26\u53F7 \xB7 BDUSS",
+              /* @__PURE__ */ (0, import_jsx_runtime.jsx)(
+                "input",
+                {
+                  type: "password",
+                  autoComplete: "new-password",
+                  spellCheck: false,
+                  disabled,
+                  style: { background: "transparent", border: "1px solid #8888", color: "inherit", borderRadius: 6, padding: 10, minWidth: 0 },
+                  placeholder: "\u4EC5\u586B\u5199 BDUSS \u7684\u503C",
+                  value: draft,
+                  onChange: (event) => {
+                    setDraft(event.target.value);
+                    setMessage("");
+                  }
                 }
-              }
-            )
-          ] }),
-          /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", { style: { display: "flex", gap: 8, flexWrap: "wrap" }, children: [
-            /* @__PURE__ */ (0, import_jsx_runtime.jsx)("button", { style: { ...button, background: "var(--dsw-alias-link, #1465cc)", color: "white", opacity: disabled || !draft.trim() ? 0.55 : 1 }, disabled: disabled || !draft.trim(), type: "submit", children: "\u4FDD\u5B58\u914D\u7F6E" }),
-            /* @__PURE__ */ (0, import_jsx_runtime.jsx)("button", { style: { ...button, color: "inherit", background: "transparent" }, disabled, type: "button", onClick: () => void update(true), children: "\u6E05\u9664\u51ED\u636E" })
-          ] }),
-          /* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", { role: "status", children: state.status === "loading" ? "\u6B63\u5728\u8BFB\u53D6\u914D\u7F6E\u2026" : state.status !== "ready" || !state.writable ? "\u5F53\u524D\u914D\u7F6E\u4E0D\u53EF\u5199\uFF0C\u8BF7\u68C0\u67E5\u63D2\u4EF6\u662F\u5426\u542F\u7528\u3002" : message })
-        ]
-      }
-    );
+              )
+            ] }),
+            /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", { style: { display: "flex", gap: 8, flexWrap: "wrap" }, children: [
+              /* @__PURE__ */ (0, import_jsx_runtime.jsx)("button", { style: { ...button, background: "var(--dsw-alias-link, #1465cc)", color: "white", opacity: disabled || !draft.trim() ? 0.55 : 1 }, disabled: disabled || !draft.trim(), type: "submit", children: "\u4FDD\u5B58\u914D\u7F6E" }),
+              /* @__PURE__ */ (0, import_jsx_runtime.jsx)("button", { style: { ...button, color: "inherit", background: "transparent" }, disabled, type: "button", onClick: () => void update(true), children: "\u6E05\u9664\u51ED\u636E" })
+            ] }),
+            /* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", { role: "status", children: state.status === "loading" ? "\u6B63\u5728\u8BFB\u53D6\u914D\u7F6E\u2026" : state.status !== "ready" || !state.writable ? "\u5F53\u524D\u914D\u7F6E\u4E0D\u53EF\u5199\uFF0C\u8BF7\u68C0\u67E5\u63D2\u4EF6\u662F\u5426\u542F\u7528\u3002" : message })
+          ]
+        }
+      ),
+      /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Personality, {})
+    ] });
   }
   ctx.effect(() => ctx.slots.inject("plugins.bundle.config", () => ctx.slots.register({
     name: "plugins.bundle.config",

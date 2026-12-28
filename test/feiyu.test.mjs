@@ -56,6 +56,21 @@ test('DSH registration, credential isolation, pagination and content', async con
   assert.equal(paths.length, 4)
 })
 
+test('persona guidance responds to live settings without exposing credentials', () => {
+  const settings = { enabled: true, memes: 0, length: 'long', autoLearn: false, bduss: secret }
+  const registered = new Map()
+  apply({ tools: { register: tool => registered.set(tool.name, tool) } },
+    Object.fromEntries(Object.keys(settings).map(key => [key, { get: () => settings[key] }])))
+  const guide = () => registered.get('tieba_context').guidance.text(['tieba_context'])
+  assert.match(guide(), /不用梗/)
+  assert.match(guide(), /展开聊/)
+  assert.match(guide(), /不要为了学语气主动访问/)
+  assert.ok(!guide().includes(secret))
+  settings.enabled = false
+  assert.match(guide(), /人格已关闭/)
+  assert.doesNotMatch(guide(), /玩梗频率/)
+})
+
 test('forum chat preserves nested context, counts across threads and isolates forums', async context => {
   const paths = fakeTieba(context)
   bduss = secret
@@ -64,12 +79,17 @@ test('forum chat preserves nested context, counts across threads and isolates fo
   const data = await chat({ bar: 'one', topic: 'nested' })
   assert.equal(data.sampledThreads, 2)
   assert.equal(data.sampledMessages, 4)
+  assert.deepEqual(data.styleExamples[0].dialogue, [{ floor: 1, prompt: 'body', reply: 'nested' }])
   assert.deepEqual(data.discussions[0].turns[0], { floor: 1, text: 'body', replies: ['nested'] })
   assert.deepEqual(data.repeatedAcrossThreads[0], ['body', 2])
   assert.equal((await chat({ bar: 'one' })).cached, true)
   assert.equal(paths.length, 6)
-  assert.equal((await chat({ bar: 'two', topic: 'absent' })).matchingThreads, 0)
+  const unrelated = await chat({ bar: 'two', topic: 'absent' })
+  assert.equal(unrelated.matchingThreads, 0)
+  assert.deepEqual(unrelated.discussions, [])
+  assert.equal(unrelated.styleExamples.length, 2)
   assert.equal(paths.length, 12)
+  assert.equal((await chat({})).bar, '星穹铁道内鬼')
   bduss = undefined
   await assert.rejects(chat({ bar: 'one' }), /BDUSS/)
   await assert.rejects(run('tieba_context', { bar: 'fresh' }), /BDUSS/)
