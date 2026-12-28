@@ -81,11 +81,54 @@ test('empty results remain distinct from a verification page or an unknown respo
   bduss = secret
   context.after(() => { bduss = undefined })
   for (const status of ['ok', 'blocked', 'unavailable']) {
-    const data = JSON.parse((await run('tieba_search', { bar: '测试', topic: '未知' })).split('\n')[1])
+    const data = JSON.parse((await run('tieba_search', { bar: `测试${status}`, topic: '未知' })).split('\n')[1])
     assert.equal(data.status, status)
     assert.deepEqual(data.hits, [])
     assert.deepEqual(data.lists, ['latest', 'hot'])
   }
+})
+
+test('limited search provides a credential-free browser link and accepts only Tieba thread URLs', async context => {
+  const paths = fakeTieba(context, url => {
+    if (url.pathname.endsWith('/pb/page')) return { post_list: [{ id: '1', content: url.searchParams.get('kz') }] }
+  })
+  bduss = secret
+  context.after(() => { bduss = undefined })
+  const data = JSON.parse((await run('tieba_context', { bar: '星穹铁道内鬼', topic: '鸣潮 流水', refresh: true })).split('\n')[1])
+  assert.equal(data.search.browserUrl, 'https://tieba.baidu.com/f/search/res?ie=utf-8&isnew=1&kw=%E6%98%9F%E7%A9%B9%E9%93%81%E9%81%93%E5%86%85%E9%AC%BC&qw=%E9%B8%A3%E6%BD%AE')
+  assert.equal(data.search.outcome, 'limited')
+  const before = paths.length
+  await assert.rejects(run('tieba_read', { tid: 'https://example.com/p/42' }), /Invalid Tieba ID/)
+  await assert.rejects(run('tieba_read', { tid: data.search.browserUrl }), /Invalid Tieba ID/)
+  assert.equal(paths.length, before)
+  const post = await run('tieba_read', { tid: 'https://tieba.baidu.com/p/12345?share=ignored#reply' })
+  assert.match(post, /12345/)
+  assert.doesNotMatch(post, /ignored/)
+})
+
+test('blocked search finds the requested game on the grossing chart without reading unrelated threads', async context => {
+  const paths = fakeTieba(context, url => {
+    if (url.pathname.endsWith('/frs/page')) return { thread_list: [
+      { id: '10', title: '其他游戏流水榜', reply_num: 999 },
+      { id: '12', title: '鸣潮畅销榜下滑' },
+    ] }
+  })
+  bduss = secret
+  context.after(() => { bduss = undefined })
+  const chat = async topic => JSON.parse((await run('tieba_context', { bar: 'charts', topic })).split('\n')[1])
+  const initial = await chat('鸣潮 流水 掉')
+  assert.equal(initial.search.status, 'blocked')
+  assert.equal(initial.search.outcome, 'found')
+  assert.deepEqual(initial.search.hits.map(hit => hit.tid), ['12'])
+  assert.equal(initial.discussions[0].title, '鸣潮畅销榜下滑')
+  assert.equal((await chat('鸣朝 流水榜')).cached, true)
+  const before = paths.length
+  const followup = JSON.parse((await run('tieba_search', { bar: 'charts', topic: '鸣潮 榜单' })).split('\n')[1])
+  assert.equal(followup.cooldown, true)
+  assert.equal(followup.outcome, 'found')
+  assert.equal(globalThis.fetch.mock.callCount(), 1)
+  assert.equal(paths.length, before)
+  assert.equal(paths.filter(path => path.endsWith('/pb/page')).length, 1)
 })
 
 test('blocked search still finds a hot topic when latest fails', async context => {
@@ -122,7 +165,7 @@ test('persona guidance responds to live settings without exposing credentials', 
 test('chat ignores moderation posts and filler while retaining actual exchanges', async context => {
   const paths = fakeTieba(context, url => {
     if (url.pathname.endsWith('/frs/page')) return { thread_list: [
-      { id: '1', title: '本吧吧规与公告', reply_num: 999 },
+      { id: '1', title: '本吧吧规与公告：鸣潮流水话题', reply_num: 999 },
       { id: '2', title: '鸣潮这期池子的流水' }, { id: '3', title: '这条吧规合理吗？' },
     ] }
     if (url.pathname.endsWith('/pb/page')) return { post_list: [
@@ -135,7 +178,8 @@ test('chat ignores moderation posts and filler while retaining actual exchanges'
   bduss = secret
   context.after(() => { bduss = undefined })
   const data = JSON.parse((await run('tieba_context', { bar: 'chat', topic: '鸣潮 流水' })).split('\n')[1])
-  assert.equal(paths.length, 6)
+  assert.equal(paths.length, 4)
+  assert.equal(data.sampledThreads, 1)
   assert.equal(data.matchingThreads, 1)
   assert.equal(data.styleExamples[0].dialogue[0].floor, 3)
   assert.equal(data.styleExamples[0].dialogue[0].reply, '才第一天啊')

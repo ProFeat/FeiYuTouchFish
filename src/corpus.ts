@@ -1,5 +1,5 @@
 import type { createTieba } from './tieba.ts'
-import { keywords, type Hit } from './search.ts'
+import { keywords, searchUrl, type Hit } from './search.ts'
 
 type Client = ReturnType<typeof createTieba>
 type Thread = Pick<Hit, 'title' | 'url' | 'tid'> & { snippet?: string }
@@ -81,9 +81,10 @@ function describe(samples: Sample[], topic: string) {
     }
   }
   const matches = matcher(topic)
-  const relevant = samples.filter(item => matches([item.title, item.snippet, ...lines(item)].join(' ')))
+  const relevant = samples.filter(item => matches(`${item.title} ${item.snippet ?? ''}`) ||
+    item.turns.some(turn => matches([item.title, turn.text, ...turn.replies].join(' '))))
   const styleExamples = []
-  for (const item of new Set([...relevant, ...samples])) {
+  for (const item of topic && relevant.length ? relevant : samples) {
     const dialogue = exchanges(item, matches)
     if (dialogue.length) styleExamples.push({ url: item.url, dialogue })
     if (styleExamples.length === 5) break
@@ -94,20 +95,30 @@ function describe(samples: Sample[], topic: string) {
     styleExamples,
     matchingThreads: relevant.length,
     discussions: relevant.slice(0, 4).map(item => ({ ...item, turns: item.turns.slice().sort((left, right) =>
-      Number([right.text, ...right.replies].some(matches)) - Number([left.text, ...left.replies].some(matches)),
+      Number(matches([item.title, right.text, ...right.replies].join(' '))) - Number(matches([item.title, left.text, ...left.replies].join(' '))),
     ).slice(0, 5).sort((left, right) => left.floor - right.floor) })),
   }
 }
 
 function matcher(topic: string) {
-  const words = topic.toLowerCase().split(/\s+/u)
-  return (text: string) => words.every(word => text.toLowerCase().includes(word))
+  const aliases: Record<string, string[]> = {
+    鸣潮: ['鸣潮', '鸣朝', 'wuthering waves'],
+    流水: ['流水', '畅销榜', '氪金榜', '收入榜', '营收'],
+    流水榜: ['流水榜', '畅销榜', '氪金榜', '收入榜', '流水排名', '流水排行'],
+    畅销榜: ['畅销榜', '流水榜', '收入榜', '氪金榜'],
+    榜单: ['榜单', '流水榜', '畅销榜', '氪金榜', '收入榜', '排行榜'],
+  }
+  const groups = topic.toLowerCase().split(/\s+/u).map(word => Object.hasOwn(aliases, word) ? aliases[word]! : [word])
+  return (text: string) => {
+    const normalized = text.toLowerCase()
+    return groups.every(group => group.some(word => normalized.includes(word)))
+  }
 }
 
 export async function lookup(client: Client, bar: string, topic: string) {
   const query = keywords(topic)
   const matches = matcher(query)
-  const queries = [query]
+  const queries: string[] = []
   const found = new Map<string, Thread>()
   const add = (items: Thread[]) => {
     for (const item of items) {
@@ -116,6 +127,7 @@ export async function lookup(client: Client, bar: string, topic: string) {
   }
   const direct = (item: Thread) => matches(`${item.title} ${item.snippet ?? ''}`)
   const first = await client.search(bar, query)
+  if (!first.skipped) queries.push(query)
   let status = first.status
   add(first.hits)
   const words = query.split(' ')
@@ -147,9 +159,14 @@ export async function lookup(client: Client, bar: string, topic: string) {
     }
     add(latest)
   }
-  const rank = (item: Thread) => Number(direct(item)) * 10 + Number(item.title.toLowerCase().includes(shorter.toLowerCase()))
-  const candidates = [...found.values()].sort((left, right) => rank(right) - rank(left))
-  return { search: { status, queries, lists, failedLists, hits: candidates.filter(direct).slice(0, 10) }, candidates }
+  const subject = matcher(shorter)
+  const rank = (item: Thread) => Number(direct(item)) * 10 + Number(subject(`${item.title} ${item.snippet ?? ''}`))
+  const candidates = [...found.values()].filter(item => words.length === 1 || rank(item) > 0)
+    .sort((left, right) => rank(right) - rank(left))
+  const hits = candidates.filter(direct).slice(0, 10)
+  const outcome = hits.length ? 'found' : status === 'ok' && !failedLists.length ? 'no_match' : 'limited'
+  const browserUrl = outcome === 'found' ? undefined : searchUrl(bar, shorter)
+  return { search: { status, outcome, browserUrl, cooldown: first.skipped, queries, lists, failedLists, hits }, candidates }
 }
 
 export function createCorpus(client: Client) {
@@ -189,6 +206,8 @@ export function createCorpus(client: Client) {
     while (store.size > 100) store.delete(store.keys().next().value!)
     if (store.size) forums.set(name, store)
     if (forums.size > 10) forums.delete(forums.keys().next().value!)
-    return { bar: name, cached: false, search, incomplete, ...describe(current(), keyword) }
+    const summary = describe(current(), keyword)
+    if (search && summary.matchingThreads) search.outcome = 'found'
+    return { bar: name, cached: false, search, incomplete, ...summary }
   }
 }
