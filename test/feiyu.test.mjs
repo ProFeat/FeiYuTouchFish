@@ -4,13 +4,16 @@ import { EventEmitter } from 'node:events'
 import { Readable } from 'node:stream'
 import https from 'node:https'
 import { syncBuiltinESMExports } from 'node:module'
-import { apply } from '../dist/index.js'
+import { apply, Config } from '../dist/index.js'
 
 const tools = new Map()
-apply({ tools: { register: tool => tools.set(tool.name, tool) } })
+let bduss
+apply({ tools: { register: tool => tools.set(tool.name, tool) } }, { bduss: { get: () => bduss } })
 const run = (name, args) => tools.get(name).execute(args, {})
 const secret = 'feiyu-test-only'
-delete process.env.FEIYU_BDUSS
+test('DSH marks BDUSS as a secret', () => {
+  assert.equal(Config.dict.bduss.meta.role, 'secret')
+})
 
 function fakeTieba(context) {
   const paths = []
@@ -38,8 +41,10 @@ test('DSH registration, credential isolation, pagination and content', async con
   const paths = fakeTieba(context)
   assert.deepEqual([...tools.keys()], ['tieba_context', 'tieba_list', 'tieba_read', 'tieba_replies'])
   await assert.rejects(run('tieba_list', { bar: 'test' }), /BDUSS/)
-  process.env.FEIYU_BDUSS = secret
-  context.after(() => { delete process.env.FEIYU_BDUSS })
+  bduss = 'BDUSS=invalid; other=invalid'
+  await assert.rejects(run('tieba_list', { bar: 'test' }), /仅填写/)
+  bduss = secret
+  context.after(() => { bduss = undefined })
   await assert.rejects(run('tieba_read', { tid: '42', page: 0 }), /Invalid page/)
   await assert.rejects(run('tieba_replies', { tid: '42', pid: 'abc' }), /Invalid Tieba ID/)
   assert.equal(paths.length, 0)
@@ -53,8 +58,8 @@ test('DSH registration, credential isolation, pagination and content', async con
 
 test('forum chat preserves nested context, counts across threads and isolates forums', async context => {
   const paths = fakeTieba(context)
-  process.env.FEIYU_BDUSS = secret
-  context.after(() => { delete process.env.FEIYU_BDUSS })
+  bduss = secret
+  context.after(() => { bduss = undefined })
   const chat = async args => JSON.parse((await run('tieba_context', args)).split('\n')[1])
   const data = await chat({ bar: 'one', topic: 'nested' })
   assert.equal(data.sampledThreads, 2)
@@ -65,10 +70,8 @@ test('forum chat preserves nested context, counts across threads and isolates fo
   assert.equal(paths.length, 6)
   assert.equal((await chat({ bar: 'two', topic: 'absent' })).matchingThreads, 0)
   assert.equal(paths.length, 12)
-  delete process.env.FEIYU_BDUSS
-  const fallback = await chat({ bar: 'one', refresh: true })
-  assert.equal(fallback.cached, true)
-  assert.match(fallback.warning, /Historical/)
+  bduss = undefined
+  await assert.rejects(chat({ bar: 'one' }), /BDUSS/)
   await assert.rejects(run('tieba_context', { bar: 'fresh' }), /BDUSS/)
 })
 

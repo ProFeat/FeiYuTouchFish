@@ -13,8 +13,8 @@ function checkedPage(page: number) {
 export function createTieba(secret: () => string, api = service) {
   function credential() {
     const value = secret().trim()
-    if (!value) throw new Error('肥鱼今天吃什么需要在本地配置 FEIYU_BDUSS，请勿将凭据发到聊天中。')
-    if (!/^[\x21-\x7e]+$/.test(value) || value.includes(';')) throw new Error('Invalid BDUSS')
+    if (!value) throw new Error('请在「肥鱼今天吃什么」插件设置中填写贴吧 BDUSS，请勿将凭据发到聊天中。')
+    if (!/^[\x21-\x7e]+$/.test(value) || value.includes(';') || /^BDUSS=/i.test(value)) throw new Error('请仅填写 BDUSS 的值，不要粘贴完整 Cookie。')
     return `BDUSS=${value}`
   }
 

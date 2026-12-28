@@ -6,20 +6,11 @@
 
 首次安装运行 `npm ci`，修改代码后运行 `npm test`。项目自带开发用的 Node 24 和 DSH 0.4.0-rc.1。已经构建时可直接用 `npm run dsh` 启动，临时补丁会随本次启动加载，模型由 DSH 配置。
 
-真实读取需要本人有权使用的贴吧登录凭据。已有 `FEIYU_BDUSS` 环境变量时直接启动。也可在自己的 PowerShell 中执行以下命令，在本地隐藏输入框输入单独的 BDUSS 值。不要发到聊天、写进仓库或粘贴完整 Cookie。
+## 桌面版设置
 
-```powershell
-$credential = Read-Host 'BDUSS' -AsSecureString
-try {
-    $env:FEIYU_BDUSS = [System.Net.NetworkCredential]::new('', $credential).Password
-    npm run dsh
-} finally {
-    Remove-Item Env:FEIYU_BDUSS -ErrorAction SilentlyContinue
-    $credential.Dispose()
-}
-```
+真实读取需要本人有权使用的贴吧登录凭据。请在 DSH 的桌面版设置中填写单独的 BDUSS 值（不要粘贴完整 Cookie，也不要发到聊天或写进仓库）。清空并保存即可停用，凭据只在本地使用。
 
-环境变量可被 DSH 和继承环境的子进程读取，仅在信任的本地环境使用。贴吧接口可能受登录状态或平台限制影响。帖子摘录会进入 DSH 会话，可能由配置的模型服务处理并保存在会话历史中。
+贴吧接口可能受登录状态或平台限制影响。帖子摘录会进入 DSH 会话，可能由配置的模型服务处理并保存在会话历史中。
 
 ## 试聊
 

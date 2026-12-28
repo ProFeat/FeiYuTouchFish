@@ -1,11 +1,16 @@
 {
   "name": "dsh-plugin-feiyu",
-  "displayName": "肥鱼今天吃什么",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "private": true,
   "type": "module",
   "main": "./dist/index.js",
-  "files": ["dist/index.js", "cordis.patch.yml"],
+  "icon": "./dist/icon.webp",
+  "files": [
+    "locale",
+    "dist/index.js",
+    "cordis.patch.yml",
+    "dist/icon.webp"
+  ],
   "dsh": {
     "bundle": {
       "patch": "./cordis.patch.yml"
@@ -17,7 +22,8 @@
     "dsh": "node scripts/launch.mjs"
   },
   "peerDependencies": {
-    "@deepseek-ai/dsh-tools": "0.4.0-rc.1"
+    "@deepseek-ai/dsh-tools": "0.4.0-rc.1",
+    "@deepseek-ai/schemastery": "~3.21.0"
   },
   "devDependencies": {
     "@deepseek-ai/dsh": "0.4.0-rc.1",
