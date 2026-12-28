@@ -1,7 +1,11 @@
 import { parse } from 'node-html-parser'
 
 export type Hit = { tid: string, title: string, url: string, snippet: string }
-export type SearchPage = { status: 'ok' | 'blocked' | 'unavailable', hits: Hit[] }
+export type SearchPage = {
+  status: 'ok' | 'blocked' | 'unavailable'
+  reason?: 'verification' | 'login' | 'forbidden' | 'rate_limit' | 'redirect' | 'http_error' | 'unknown_page' | 'network' | 'too_large'
+  hits: Hit[]
+}
 
 export function keywords(topic: string) {
   const text = topic.trim().replace(/^(?:如何评价|怎么看待|怎么看|聊聊|搜一下|查一下)\s*/u, '').replace(/[？?！!。]+$/u, '')
@@ -29,7 +33,8 @@ export function threadId(value: string) {
 export function parseSearch(html: string, forum: string): SearchPage {
   const doc = parse(html)
   const title = doc.querySelector('title')?.text ?? ''
-  if (/安全验证|访问验证|登录百度/u.test(title)) return { status: 'blocked', hits: [] }
+  if (/安全验证|访问验证/u.test(title)) return { status: 'blocked', reason: 'verification', hits: [] }
+  if (/登录百度|百度登录/u.test(title)) return { status: 'blocked', reason: 'login', hits: [] }
   const rows = doc.querySelectorAll('.s_post')
   const hits = new Map<string, Hit>()
   let recognized = false
@@ -49,7 +54,8 @@ export function parseSearch(html: string, forum: string): SearchPage {
       snippet: (row.querySelector('.p_content')?.text ?? '').replace(/\s+/gu, ' ').trim().slice(0, 220) })
   }
   const empty = !rows.length && /没有找到相关|没有搜到相关|未找到相关|抱歉，没有找到/u.test(doc.text)
-  return { status: recognized || empty ? 'ok' : 'unavailable', hits: [...hits.values()] }
+  if (!recognized && !empty) return { status: 'unavailable', reason: 'unknown_page', hits: [] }
+  return { status: 'ok', hits: [...hits.values()] }
 }
 
 export async function searchForum(bar: string, query: string, cookie: string): Promise<SearchPage> {
@@ -58,17 +64,21 @@ export async function searchForum(bar: string, query: string, cookie: string): P
     const response = await fetch(url, { headers: { Cookie: cookie }, redirect: 'manual', signal: AbortSignal.timeout(4500) })
     if (!response.ok || !response.body) {
       await response.body?.cancel()
-      return { status: [301, 302, 401, 403, 429].includes(response.status) ? 'blocked' : 'unavailable', hits: [] }
+      const status = response.status
+      if (status === 401) return { status: 'blocked', reason: 'login', hits: [] }
+      if (status === 403) return { status: 'blocked', reason: 'forbidden', hits: [] }
+      if (status === 429) return { status: 'blocked', reason: 'rate_limit', hits: [] }
+      return { status: 'unavailable', reason: status >= 300 && status < 400 ? 'redirect' : 'http_error', hits: [] }
     }
     const chunks: Buffer[] = []
     let size = 0
     for await (const chunk of response.body) {
       size += chunk.byteLength
-      if (size > 1_500_000) return { status: 'unavailable', hits: [] }
+      if (size > 1_500_000) return { status: 'unavailable', reason: 'too_large', hits: [] }
       chunks.push(Buffer.from(chunk))
     }
     return parseSearch(Buffer.concat(chunks).toString('utf8'), bar)
   } catch {
-    return { status: 'unavailable', hits: [] }
+    return { status: 'unavailable', reason: 'network', hits: [] }
   }
 }

@@ -12,7 +12,7 @@ function checkedPage(page: number) {
 }
 
 export function createTieba(secret: () => string, api = service) {
-  const limited = new Map<string, { until: number, lists: Map<service.ThreadSortMode, service.TiebaThread[]> }>()
+  const limited = new Map<string, { until: number, reason: string | undefined, lists: Map<service.ThreadSortMode, service.TiebaThread[]> }>()
   function cooldown(bar: string) {
     const entry = limited.get(bar)
     if (entry && entry.until > Date.now()) return entry
@@ -32,10 +32,11 @@ export function createTieba(secret: () => string, api = service) {
       if (!bar.trim() || bar.length > 60 || !topic.trim() || topic.length > 80) throw new Error('Invalid forum or topic')
       const name = bar.trim()
       const cookie = credential()
-      if (cooldown(name)) return { status: 'blocked' as const, hits: [], skipped: true }
+      const recent = cooldown(name)
+      if (recent) return { status: 'blocked' as const, reason: recent.reason, hits: [], skipped: true }
       const page = await searchForum(name, topic.trim(), cookie)
       if (page.status === 'blocked') {
-        limited.set(name, { until: Date.now() + 60_000, lists: new Map() })
+        limited.set(name, { until: Date.now() + 60_000, reason: page.reason, lists: new Map() })
         if (limited.size > 10) limited.delete(limited.keys().next().value!)
       }
       return { ...page, skipped: false }

@@ -129,6 +129,7 @@ export async function lookup(client: Client, bar: string, topic: string) {
   const first = await client.search(bar, query)
   if (!first.skipped) queries.push(query)
   let status = first.status
+  let reason = first.reason
   add(first.hits)
   const words = query.split(' ')
   const shorter = words[0]!
@@ -136,6 +137,7 @@ export async function lookup(client: Client, bar: string, topic: string) {
     queries.push(shorter)
     const second = await client.search(bar, shorter)
     status = second.status
+    reason = second.reason
     add(second.hits)
   }
   const lists: string[] = []
@@ -166,7 +168,7 @@ export async function lookup(client: Client, bar: string, topic: string) {
   const hits = candidates.filter(direct).slice(0, 10)
   const outcome = hits.length ? 'found' : status === 'ok' && !failedLists.length ? 'no_match' : 'limited'
   const browserUrl = outcome === 'found' ? undefined : searchUrl(bar, shorter)
-  return { search: { status, outcome, browserUrl, cooldown: first.skipped, queries, lists, failedLists, hits }, candidates }
+  return { search: { status, reason, outcome, browserUrl, cooldown: first.skipped, queries, lists, failedLists, hits }, candidates }
 }
 
 export function createCorpus(client: Client) {

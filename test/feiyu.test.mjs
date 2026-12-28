@@ -40,7 +40,7 @@ function fakeTieba(context, fixture, search = async () => new Response('', { sta
 
 test('DSH registration, credential isolation, pagination and content', async context => {
   const paths = fakeTieba(context)
-  assert.deepEqual([...tools.keys()], ['tieba_context', 'tieba_search', 'tieba_list', 'tieba_read', 'tieba_replies'])
+  assert.deepEqual([...tools.keys()], ['tieba_context', 'tieba_search', 'tieba_list', 'tieba_read_links', 'tieba_read', 'tieba_replies'])
   await assert.rejects(run('tieba_list', { bar: 'test' }), /BDUSS/)
   bduss = 'BDUSS=invalid; other=invalid'
   await assert.rejects(run('tieba_list', { bar: 'test' }), /仅填写/)
@@ -104,6 +104,37 @@ test('limited search provides a credential-free browser link and accepts only Ti
   const post = await run('tieba_read', { tid: 'https://tieba.baidu.com/p/12345?share=ignored#reply' })
   assert.match(post, /12345/)
   assert.doesNotMatch(post, /ignored/)
+})
+
+test('browser links are validated before fetching, deduplicated, capped and stripped of sharing parameters', async context => {
+  const paths = fakeTieba(context)
+  bduss = secret
+  context.after(() => { bduss = undefined })
+  const url = 'https://tieba.baidu.com/p/'
+  await assert.rejects(run('tieba_read_links', { links: [url + '1', 'https://example.org/p/2'] }))
+  assert.equal(paths.length, 0)
+  const links = ['1?share=discard', '1#reply', '2', '3', '4'].map(value => url + value)
+  const reply = await run('tieba_read_links', { links })
+  assert.deepEqual(JSON.parse(reply.split('\n')[1]).threads.map(item => item.url), [url + '1', url + '2', url + '3'])
+  assert.equal(paths.length, 3)
+  assert.equal(globalThis.fetch.mock.callCount(), 0)
+  assert.doesNotMatch(reply, /discard/)
+})
+
+test('browser handoff separates redirects from access controls without exposing location or credentials', async context => {
+  const codes = [302, 401, 403, 429]
+  fakeTieba(context, undefined, async () => new Response(null, { status: codes.shift(), headers: { Location: `https://example.org/?token=${secret}` } }))
+  bduss = secret
+  context.after(() => { bduss = undefined })
+  for (const reason of ['redirect', 'login', 'forbidden', 'rate_limit']) {
+    const reply = await run('tieba_search', { bar: reason, topic: '鸣潮' })
+    assert.ok(!reply.includes(secret))
+    const data = JSON.parse(reply.split('\n')[1])
+    assert.equal(data.reason, reason)
+    assert.equal(data.status, reason === 'redirect' ? 'unavailable' : 'blocked')
+    assert.equal(new URL(data.browserUrl).hostname, 'tieba.baidu.com')
+  }
+  assert.match(tools.get('tieba_context').guidance.text([]), /读右侧贴吧搜索结果/)
 })
 
 test('blocked search finds the requested game on the grossing chart without reading unrelated threads', async context => {
