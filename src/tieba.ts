@@ -1,4 +1,5 @@
 import * as service from '../../workerTouchFish/src/tiebaService.ts'
+import { searchForum } from './search.ts'
 
 function id(value: string) {
   if (!/^[1-9]\d{0,19}$/.test(value)) throw new Error('Invalid Tieba ID')
@@ -19,6 +20,10 @@ export function createTieba(secret: () => string, api = service) {
   }
 
   return {
+    async search(bar: string, topic: string) {
+      if (!bar.trim() || bar.length > 60 || !topic.trim() || topic.length > 80) throw new Error('Invalid forum or topic')
+      return searchForum(bar.trim(), topic.trim(), credential())
+    },
     async list(bar: string, sort: service.ThreadSortMode = 'latest', keyword = '') {
       const name = bar.trim()
       if (!name || name.length > 60 || !['latest', 'hot'].includes(sort)) throw new Error('Invalid forum or sort')

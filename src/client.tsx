@@ -61,7 +61,7 @@ export function apply(ctx: Context) {
 				<div style={row} role="group" aria-label="回复长度">回复长度
 					{(Object.keys(lengths) as Persona['length'][]).map(key => <button key={key} type="button" style={selected(values.length === key)} aria-pressed={values.length === key} onClick={() => change({ length: key })}>{lengths[key]}</button>)}
 				</div>
-				<label style={row}><input type="checkbox" checked={values.autoLearn} onChange={event => change({ autoLearn: event.target.checked })} />陪聊时自动采样贴吧语气</label>
+				<label style={row}><input type="checkbox" checked={values.autoLearn} onChange={event => change({ autoLearn: event.target.checked })} />陪聊时自动搜索吧内话题并采样语气</label>
 			</fieldset>}
 			<div style={row}>
 				<button style={{ ...selected(true), opacity: disabled || !dirty.length ? 0.55 : 1 }} disabled={disabled || !dirty.length} type="submit">保存人格</button>

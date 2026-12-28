@@ -1,6 +1,6 @@
 {
   "name": "dsh-plugin-feiyu",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "private": true,
   "type": "module",
   "main": "./dist/index.js",
@@ -22,14 +22,17 @@
   "dsh": {
     "client": {
       "platform": "web",
-      "inject": ["@deepseek-ai/dsh-client-ui-settings", "@deepseek-ai/dsh-client-ui-plugin-manager"]
+      "inject": [
+        "@deepseek-ai/dsh-client-ui-settings",
+        "@deepseek-ai/dsh-client-ui-plugin-manager"
+      ]
     },
     "bundle": {
       "patch": "./cordis.patch.yml"
     }
   },
   "scripts": {
-    "build": "tsc --noEmit && esbuild src/index.ts --platform=node --format=esm --packages=external --outfile=dist/index.js --bundle",
+    "build": "tsc --noEmit && esbuild src/index.ts --platform=node --format=esm --external:@deepseek-ai/* --outfile=dist/index.js --bundle",
     "postbuild": "node scripts/client.mjs",
     "test": "npm run build && node --test test/*.test.mjs",
     "dsh": "node scripts/launch.mjs"
@@ -44,6 +47,7 @@
     "@types/react": "^19.3.4",
     "esbuild": "latest",
     "node": "^24.22.3",
+    "node-html-parser": "^7.1.0",
     "typescript": "latest"
   }
 }

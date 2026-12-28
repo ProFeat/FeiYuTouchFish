@@ -129,7 +129,7 @@ function apply(ctx) {
             ] }),
             /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("label", { style: row, children: [
               /* @__PURE__ */ (0, import_jsx_runtime.jsx)("input", { type: "checkbox", checked: values.autoLearn, onChange: (event) => change({ autoLearn: event.target.checked }) }),
-              "\u966A\u804A\u65F6\u81EA\u52A8\u91C7\u6837\u8D34\u5427\u8BED\u6C14"
+              "\u966A\u804A\u65F6\u81EA\u52A8\u641C\u7D22\u5427\u5185\u8BDD\u9898\u5E76\u91C7\u6837\u8BED\u6C14"
             ] })
           ] }),
           /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", { style: row, children: [
