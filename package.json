@@ -1,0 +1,24 @@
+{
+  "name": "dsh-plugin-feiyu",
+  "displayName": "肥鱼今天吃什么",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "main": "./dist/index.js",
+  "files": ["dist"],
+  "scripts": {
+    "build": "tsc --noEmit && esbuild src/index.ts --platform=node --format=esm --packages=external --outfile=dist/index.js --bundle",
+    "test": "npm run build && node --test test/*.test.mjs",
+    "dsh": "node scripts/launch.mjs"
+  },
+  "peerDependencies": {
+    "@deepseek-ai/dsh-tools": "0.4.0-rc.1"
+  },
+  "devDependencies": {
+    "@deepseek-ai/dsh": "0.4.0-rc.1",
+    "@types/node": "^24",
+    "esbuild": "latest",
+    "node": "^24.22.3",
+    "typescript": "latest"
+  }
+}

@@ -1,0 +1,74 @@
+import { test } from 'node:test'
+import assert from 'node:assert/strict'
+import { EventEmitter } from 'node:events'
+import { Readable } from 'node:stream'
+import https from 'node:https'
+import { syncBuiltinESMExports } from 'node:module'
+import { apply } from '../dist/index.js'
+
+const tools = new Map()
+apply({ tools: { register: tool => tools.set(tool.name, tool) } })
+const run = (name, args) => tools.get(name).execute(args, {})
+const secret = 'feiyu-test-only'
+delete process.env.FEIYU_BDUSS
+
+function fakeTieba(context) {
+  const paths = []
+  context.mock.method(https, 'get', (options, respond) => {
+    assert.equal(options.headers.Cookie, `BDUSS=${secret}`)
+    const url = new URL(options.path, 'https://tieba.baidu.com')
+    paths.push(url.pathname)
+    const payload = {
+      '/c/f/frs/page': { thread_list: [{ id: '42', title: 'demo', reply_num: 9 }, { id: '18', title: 'other' }] },
+      '/c/f/pb/page': { post_list: [{ id: '23', floor: 1, content: 'body', sub_post_number: 1 }] },
+      '/c/f/pb/floor': { subpost_list: [{ id: '89', content: 'nested' }] },
+    }[url.pathname]
+    assert.ok(payload)
+    const response = Readable.from([JSON.stringify(payload)])
+    response.statusCode = 200
+    respond(response)
+    return Object.assign(new EventEmitter(), { setTimeout() {} })
+  })
+  syncBuiltinESMExports()
+  context.after(() => { context.mock.restoreAll(); syncBuiltinESMExports() })
+  return paths
+}
+
+test('DSH registration, credential isolation, pagination and content', async context => {
+  const paths = fakeTieba(context)
+  assert.deepEqual([...tools.keys()], ['tieba_context', 'tieba_list', 'tieba_read', 'tieba_replies'])
+  await assert.rejects(run('tieba_list', { bar: 'test' }), /BDUSS/)
+  process.env.FEIYU_BDUSS = secret
+  context.after(() => { delete process.env.FEIYU_BDUSS })
+  await assert.rejects(run('tieba_read', { tid: '42', page: 0 }), /Invalid page/)
+  await assert.rejects(run('tieba_replies', { tid: '42', pid: 'abc' }), /Invalid Tieba ID/)
+  assert.equal(paths.length, 0)
+  const result = await run('tieba_list', { bar: 'test', hot: true, keyword: 'demo' })
+  assert.ok(!result.includes(secret) && !result.includes('other'))
+  assert.equal(result.split('https://tieba.baidu.com/p/42').length, 2)
+  assert.match(await run('tieba_read', { tid: '42', page: 2 }), /body/)
+  assert.match(await run('tieba_replies', { tid: '42', pid: '23' }), /nested/)
+  assert.equal(paths.length, 4)
+})
+
+test('forum chat preserves nested context, counts across threads and isolates forums', async context => {
+  const paths = fakeTieba(context)
+  process.env.FEIYU_BDUSS = secret
+  context.after(() => { delete process.env.FEIYU_BDUSS })
+  const chat = async args => JSON.parse((await run('tieba_context', args)).split('\n')[1])
+  const data = await chat({ bar: 'one', topic: 'nested' })
+  assert.equal(data.sampledThreads, 2)
+  assert.equal(data.sampledMessages, 4)
+  assert.deepEqual(data.discussions[0].turns[0], { floor: 1, text: 'body', replies: ['nested'] })
+  assert.deepEqual(data.repeatedAcrossThreads[0], ['body', 2])
+  assert.equal((await chat({ bar: 'one' })).cached, true)
+  assert.equal(paths.length, 6)
+  assert.equal((await chat({ bar: 'two', topic: 'absent' })).matchingThreads, 0)
+  assert.equal(paths.length, 12)
+  delete process.env.FEIYU_BDUSS
+  const fallback = await chat({ bar: 'one', refresh: true })
+  assert.equal(fallback.cached, true)
+  assert.match(fallback.warning, /Historical/)
+  await assert.rejects(run('tieba_context', { bar: 'fresh' }), /BDUSS/)
+})
+
