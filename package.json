@@ -15,6 +15,7 @@
   "files": [
     "locale",
     "dist/index.js",
+    "dist/inference.js",
     "dist/client.js",
     "cordis.patch.yml",
     "dist/icon.webp"
@@ -32,7 +33,7 @@
     }
   },
   "scripts": {
-    "build": "tsc --noEmit && esbuild src/index.ts --target=node24 --platform=node --format=esm --external:@deepseek-ai/* --external:@huggingface/transformers --outfile=dist/index.js --bundle",
+    "build": "tsc --noEmit && esbuild src/index.ts src/inference.ts --target=node24 --platform=node --format=esm --external:@deepseek-ai/* --external:@huggingface/transformers --outdir=dist --bundle",
     "postbuild": "node scripts/client.mjs",
     "test": "npm run build && node --test test/*.test.mjs",
     "dsh": "node scripts/launch.mjs"

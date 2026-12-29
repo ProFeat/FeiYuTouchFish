@@ -8,7 +8,7 @@ import { DatabaseSync } from 'node:sqlite'
 import { setTimeout as delay } from 'node:timers/promises'
 import type { createTieba } from './tieba.ts'
 import { keywords } from './search.ts'
-import { semanticIndex, type embed } from './semantic.ts'
+import { semanticIndex, createInference, type Encoder } from './semantic.ts'
 import { voiceProfile, type VoiceProfile } from './profile.ts'
 
 type Client = ReturnType<typeof createTieba>
@@ -188,7 +188,7 @@ function retrieval(topic: string, variants: string[]) {
 
 let generation = 0
 
-export function createCorpus(client: Client, credential: string, encode?: typeof embed, limit = Number(process.env.FEIYU_MAX_THREADS)) {
+export function createCorpus(client: Client, credential: string, encode?: Encoder, limit = Number(process.env.FEIYU_MAX_THREADS)) {
   const capacity = Number.isSafeInteger(limit) && limit > 0 ? limit : 5000
   const account = createHash('sha256').update(credential).digest('hex')
   const directory = resolve(process.env.FEIYU_DATA_DIR || join(homedir(), '.feiyu'))
@@ -218,7 +218,8 @@ export function createCorpus(client: Client, credential: string, encode?: typeof
       return action(db)
     } finally { db.close() }
   }
-  const index = semanticIndex(database, account, encode)
+  const ownedInference = encode ? undefined : createInference()
+  const index = semanticIndex(database, account, encode ?? ownedInference!.encode)
   const recent = new Map<string, { bar: string, expires: number, samples: Sample[] }>()
   let writes = 0
   const indexing = new Map<string, Promise<void>>()
@@ -472,5 +473,6 @@ export function createCorpus(client: Client, credential: string, encode?: typeof
     const warning = keyword && !data.matchingThreads ? (data.related.length ? '仅找到候选原文，核对是否同一话题后再引用' : '未找到相关讨论，语气样本不能作为话题依据') : undefined
     return { bar: name, cached: false, stats, incomplete, warning, semantic, ...data }
   }
-  return { lookup, remember, collect, stats, profile, clear, remove, openFolder, capacity, revision: () => generation }
+  return { lookup, remember, collect, stats, profile, clear, remove, openFolder, capacity,
+    dispose: () => ownedInference?.dispose(), revision: () => generation }
 }

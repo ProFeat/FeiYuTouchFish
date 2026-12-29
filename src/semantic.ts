@@ -1,5 +1,4 @@
-import { homedir } from 'node:os'
-import { join } from 'node:path'
+import { fork } from 'node:child_process'
 import { setImmediate as yieldTurn } from 'node:timers/promises'
 import type { DatabaseSync } from 'node:sqlite'
 
@@ -34,27 +33,69 @@ function similarity(query: Float32Array) {
   }
 }
 
-async function load() {
-  const { pipeline } = await import('@huggingface/transformers')
-  return pipeline('feature-extraction', model, {
-    dtype: 'q8', device: 'cpu', cache_dir: join(homedir(), '.feiyu', 'models'),
-  })
+export function createInference() {
+  let stopped = false
+  let worker: ReturnType<typeof launch> | undefined
+  function launch() {
+    const entry = new URL(import.meta.url.endsWith('.ts') ? './inference.ts' : './inference.js', import.meta.url)
+    const child = fork(entry, [], {
+      serialization: 'advanced', execArgv: [], windowsHide: true,
+      env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' },
+    })
+    let sequence = 0
+    const requests = new Map<number, { resolve(data: Float32Array): void, reject(error: Error): void }>()
+    child.on('message', ({ id, data }: { id: number, data?: Float32Array }) => {
+      const request = requests.get(id)
+      if (!request) return
+      requests.delete(id)
+      if (data instanceof Float32Array) request.resolve(data)
+      else request.reject(new Error('Embedding failed'))
+    })
+    function fail(error: Error) {
+      for (const request of requests.values()) request.reject(error)
+      requests.clear()
+    }
+    child.on('error', fail)
+    const closed = new Promise<void>(resolve => child.once('close', () => {
+      fail(new Error('Inference process closed'))
+      worker = undefined
+      resolve()
+    }))
+    async function run(texts: string[]) {
+      const id = ++sequence
+      try {
+        const data = await new Promise<Float32Array>((resolve, reject) => {
+          requests.set(id, { resolve, reject })
+          child.send({ id, texts }, error => { if (error) reject(error) })
+        })
+        if (data.length !== texts.length * dimensions) throw new Error('Unexpected embedding dimensions')
+        return texts.map((_, index) => data.subarray(index * dimensions, (index + 1) * dimensions))
+      } finally { requests.delete(id) }
+    }
+    return { run, close() {
+      fail(new Error('Inference stopped'))
+      child.kill()
+      return closed
+    } }
+  }
+  async function encode(texts: string[]) {
+    if (stopped) throw new Error('Inference stopped')
+    worker ??= launch()
+    return worker.run(texts)
+  }
+  async function dispose() {
+    stopped = true
+    await worker?.close()
+  }
+  return { encode, dispose }
 }
 
-let pending: ReturnType<typeof load> | undefined
-export async function embed(texts: string[]) {
-  pending ??= load().catch(error => { pending = undefined; throw error })
-  const extract = await pending
-  const output = await extract(texts, { pooling: 'cls', normalize: true })
-  if (output.dims[1] !== dimensions) throw new Error('Unexpected embedding dimensions')
-  const data = output.data as Float32Array
-  return texts.map((_, index) => data.slice(index * dimensions, (index + 1) * dimensions))
-}
+export type Encoder = ReturnType<typeof createInference>['encode']
 
 type Thread = { title: string, turns: { floor: number, text: string, replies: string[] }[] }
 type Database = <Result>(action: (db: DatabaseSync) => Result) => Result
 
-export function semanticIndex(database: Database, account: string, encode = embed) {
+export function semanticIndex(database: Database, account: string, encode: Encoder) {
   async function update(bar: string, active: () => boolean) {
     let migrating = true
     while (active()) {

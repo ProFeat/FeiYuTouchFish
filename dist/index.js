@@ -340,14 +340,13 @@ import { createHash as createHash2 } from "node:crypto";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
 import { existsSync, mkdirSync, statSync, unlinkSync } from "node:fs";
-import { homedir as homedir2 } from "node:os";
-import { join as join2, resolve } from "node:path";
+import { homedir } from "node:os";
+import { join, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { setTimeout as delay } from "node:timers/promises";
 
 // src/semantic.ts
-import { homedir } from "node:os";
-import { join } from "node:path";
+import { fork } from "node:child_process";
 import { setImmediate as yieldTurn } from "node:timers/promises";
 var model = "Xenova/bge-small-zh-v1.5";
 var floatVersion = `${model}:q8:cls:1`;
@@ -377,27 +376,69 @@ function similarity(query) {
     return squared ? dot / (norm * Math.sqrt(squared)) : 0;
   };
 }
-async function load() {
-  const { pipeline } = await import("@huggingface/transformers");
-  return pipeline("feature-extraction", model, {
-    dtype: "q8",
-    device: "cpu",
-    cache_dir: join(homedir(), ".feiyu", "models")
-  });
+function createInference() {
+  let stopped = false;
+  let worker;
+  function launch() {
+    const entry = new URL(import.meta.url.endsWith(".ts") ? "./inference.ts" : "./inference.js", import.meta.url);
+    const child = fork(entry, [], {
+      serialization: "advanced",
+      execArgv: [],
+      windowsHide: true,
+      env: { ...process.env, ELECTRON_RUN_AS_NODE: "1" }
+    });
+    let sequence = 0;
+    const requests = /* @__PURE__ */ new Map();
+    child.on("message", ({ id: id2, data }) => {
+      const request = requests.get(id2);
+      if (!request) return;
+      requests.delete(id2);
+      if (data instanceof Float32Array) request.resolve(data);
+      else request.reject(new Error("Embedding failed"));
+    });
+    function fail(error) {
+      for (const request of requests.values()) request.reject(error);
+      requests.clear();
+    }
+    child.on("error", fail);
+    const closed = new Promise((resolve2) => child.once("close", () => {
+      fail(new Error("Inference process closed"));
+      worker = void 0;
+      resolve2();
+    }));
+    async function run(texts) {
+      const id2 = ++sequence;
+      try {
+        const data = await new Promise((resolve2, reject) => {
+          requests.set(id2, { resolve: resolve2, reject });
+          child.send({ id: id2, texts }, (error) => {
+            if (error) reject(error);
+          });
+        });
+        if (data.length !== texts.length * dimensions) throw new Error("Unexpected embedding dimensions");
+        return texts.map((_, index) => data.subarray(index * dimensions, (index + 1) * dimensions));
+      } finally {
+        requests.delete(id2);
+      }
+    }
+    return { run, close() {
+      fail(new Error("Inference stopped"));
+      child.kill();
+      return closed;
+    } };
+  }
+  async function encode(texts) {
+    if (stopped) throw new Error("Inference stopped");
+    worker ??= launch();
+    return worker.run(texts);
+  }
+  async function dispose() {
+    stopped = true;
+    await worker?.close();
+  }
+  return { encode, dispose };
 }
-var pending;
-async function embed(texts) {
-  pending ??= load().catch((error) => {
-    pending = void 0;
-    throw error;
-  });
-  const extract = await pending;
-  const output2 = await extract(texts, { pooling: "cls", normalize: true });
-  if (output2.dims[1] !== dimensions) throw new Error("Unexpected embedding dimensions");
-  const data = output2.data;
-  return texts.map((_, index) => data.slice(index * dimensions, (index + 1) * dimensions));
-}
-function semanticIndex(database, account, encode = embed) {
+function semanticIndex(database, account, encode) {
   async function update(bar, active) {
     let migrating = true;
     while (active()) {
@@ -687,8 +728,8 @@ var generation = 0;
 function createCorpus(client, credential, encode, limit = Number(process.env.FEIYU_MAX_THREADS)) {
   const capacity = Number.isSafeInteger(limit) && limit > 0 ? limit : 5e3;
   const account = createHash2("sha256").update(credential).digest("hex");
-  const directory = resolve(process.env.FEIYU_DATA_DIR || join2(homedir2(), ".feiyu"));
-  const file = join2(directory, "tieba.sqlite");
+  const directory = resolve(process.env.FEIYU_DATA_DIR || join(homedir(), ".feiyu"));
+  const file = join(directory, "tieba.sqlite");
   async function openFolder() {
     mkdirSync(directory, { recursive: true, mode: 448 });
     const manager = process.platform === "win32" ? "explorer.exe" : process.platform === "darwin" ? "open" : "xdg-open";
@@ -716,7 +757,8 @@ function createCorpus(client, credential, encode, limit = Number(process.env.FEI
       db.close();
     }
   }
-  const index = semanticIndex(database, account, encode);
+  const ownedInference = encode ? void 0 : createInference();
+  const index = semanticIndex(database, account, encode ?? ownedInference.encode);
   const recent = /* @__PURE__ */ new Map();
   let writes = 0;
   const indexing = /* @__PURE__ */ new Map();
@@ -795,7 +837,7 @@ function createCorpus(client, credential, encode, limit = Number(process.env.FEI
     if (saved && enabled()) void updateIndex(name).catch(() => {
     });
   }
-  function load2(name, query) {
+  function load(name, query) {
     const store = /* @__PURE__ */ new Map();
     if (!credential || !existsSync(file)) return store;
     database((db) => {
@@ -897,7 +939,7 @@ function createCorpus(client, credential, encode, limit = Number(process.env.FEI
       recent.set(key, { bar: name, expires: Date.now() + 3e5, samples: samples2.filter((item) => urls.has(item.url)) });
       if (recent.size > 32) recent.delete(recent.keys().next().value);
     }
-    const store = load2(name, query);
+    const store = load(name, query);
     const scores = /* @__PURE__ */ new Map();
     let semantic = "inactive";
     async function searchIndex() {
@@ -985,7 +1027,19 @@ function createCorpus(client, credential, encode, limit = Number(process.env.FEI
     const warning = keyword && !data.matchingThreads ? data.related.length ? "\u4EC5\u627E\u5230\u5019\u9009\u539F\u6587\uFF0C\u6838\u5BF9\u662F\u5426\u540C\u4E00\u8BDD\u9898\u540E\u518D\u5F15\u7528" : "\u672A\u627E\u5230\u76F8\u5173\u8BA8\u8BBA\uFF0C\u8BED\u6C14\u6837\u672C\u4E0D\u80FD\u4F5C\u4E3A\u8BDD\u9898\u4F9D\u636E" : void 0;
     return { bar: name, cached: false, stats: stats2, incomplete, warning, semantic, ...data };
   }
-  return { lookup, remember, collect, stats, profile, clear, remove, openFolder, capacity, revision: () => generation };
+  return {
+    lookup,
+    remember,
+    collect,
+    stats,
+    profile,
+    clear,
+    remove,
+    openFolder,
+    capacity,
+    dispose: () => ownedInference?.dispose(),
+    revision: () => generation
+  };
 }
 
 // src/persona.ts
@@ -1040,12 +1094,13 @@ function apply(ctx, config) {
   ));
   const credential = () => config.bduss.get()?.trim() ?? "";
   const client = createTieba(credential);
+  const inference = createInference();
   let session;
   function currentSession() {
     const value = credential();
     if (session?.value !== value) {
       const reader = createTieba(() => value);
-      session = { value, reader, corpus: createCorpus(reader, value) };
+      session = { value, reader, corpus: createCorpus(reader, value, inference.encode) };
     }
     return session;
   }
@@ -1143,6 +1198,7 @@ function apply(ctx, config) {
       clearInterval(timer);
       active?.abort();
       active = void 0;
+      return inference.dispose();
     };
   });
   ctx.tools.register(defineTool({

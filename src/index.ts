@@ -6,6 +6,7 @@ import { randomUUID } from 'node:crypto'
 import { createTieba } from './tieba.ts'
 import { browserSearch, threadId } from './search.ts'
 import { createCorpus } from './corpus.ts'
+import { createInference } from './semantic.ts'
 import { defaults, voice, type Persona } from './persona.ts'
 
 export const inject = ['tools']
@@ -40,12 +41,13 @@ export function apply(ctx: Context, config: Settings) {
   )) as Persona
   const credential = () => config.bduss.get()?.trim() ?? ''
   const client = createTieba(credential)
+  const inference = createInference()
   let session: { value: string, reader: ReturnType<typeof createTieba>, corpus: ReturnType<typeof createCorpus> } | undefined
   function currentSession() {
     const value = credential()
     if (session?.value !== value) {
       const reader = createTieba(() => value)
-      session = { value, reader, corpus: createCorpus(reader, value) }
+      session = { value, reader, corpus: createCorpus(reader, value, inference.encode) }
     }
     return session
   }
@@ -124,7 +126,12 @@ export function apply(ctx: Context, config: Settings) {
       if (config.autoUpdate.get() && personality().enabled && credential()) start(30)
     }, 30 * 60_000)
     timer.unref()
-    return () => { clearInterval(timer); active?.abort(); active = undefined }
+    return () => {
+      clearInterval(timer)
+      active?.abort()
+      active = undefined
+      return inference.dispose()
+    }
   })
   ctx.tools.register(defineTool({
     name: 'tieba_context',

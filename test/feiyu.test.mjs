@@ -13,7 +13,7 @@ import { runInNewContext } from 'node:vm'
 import { apply, Config } from '../dist/index.js'
 import { createCorpus } from '../src/corpus.ts'
 import { voiceProfile } from '../src/profile.ts'
-import { semanticIndex } from '../src/semantic.ts'
+import { createInference, semanticIndex } from '../src/semantic.ts'
 
 const secret = 'feiyu-test-only'
 function fixture(context, pages, reply = '回复 :才第一天啊', opening = '本层预留给其他公告链接，请勿回复。') {
@@ -414,6 +414,31 @@ test('short-term memory rechecks follow-ups and skips repeat embeddings only in 
   assert.equal(searches, 4)
   assert.deepEqual((await ask('其他游戏', 'one')).answers, [])
   assert.equal(searches, 5)
+})
+
+test('inference shares one child, waits for close and cannot restart after disposal', async context => {
+  const child = Object.assign(new EventEmitter(), { send: context.mock.fn(), kill: context.mock.fn() })
+  const launch = context.mock.method(childProcess, 'fork', () => child)
+  syncBuiltinESMExports()
+  context.after(() => { context.mock.restoreAll(); syncBuiltinESMExports() })
+  const inference = createInference()
+  assert.equal(launch.mock.callCount(), 0)
+  const first = inference.encode(['one'])
+  const second = inference.encode(['two'])
+  assert.equal(launch.mock.callCount(), 1)
+  const request = child.send.mock.calls[1].arguments[0]
+  child.emit('message', { id: request.id, data: new Float32Array(512).fill(2) })
+  assert.equal((await second)[0][0], 2)
+  const interrupted = assert.rejects(first, /stopped/)
+  let finished = false
+  const closing = inference.dispose().then(() => { finished = true })
+  await interrupted
+  assert.equal(child.kill.mock.callCount(), 1)
+  assert.equal(finished, false)
+  child.emit('close')
+  await closing
+  await assert.rejects(inference.encode(['late']), /stopped/)
+  assert.equal(launch.mock.callCount(), 1)
 })
 
 test('Int8 index converts legacy vectors without re-encoding and preserves signed cosine scores', async context => {
