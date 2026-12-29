@@ -6,13 +6,21 @@ import { browserSearch } from './search.ts'
 import type {} from '@deepseek-ai/dsh-client-ui-renderer/client'
 import type {} from '@deepseek-ai/dsh-client-ui-plugin-manager/client'
 import type {} from '@deepseek-ai/dsh-client-ui-settings/client'
-import { useState, useSyncExternalStore } from 'react'
-import { defaults, lengths, presets, tones, type Persona } from './persona.ts'
+import { useEffect, useRef, useState, useSyncExternalStore } from 'react'
+import { defaults, lengths, type Persona } from './persona.ts'
 
-export const inject = ['slots', 'configForms']
+export const inject = ['slots', 'configForms', 'connection']
+
+type LibraryState = {
+	bar: string, token: string, message: string, updated: string,
+	threads: number, floors: number, replies: number, bytes: number,
+	done: number, total: number, saved: number, failed: number,
+	running: boolean, configured: boolean, exists: boolean,
+}
+type Operation = 'status' | 'collect' | 'update' | 'stop' | 'clear' | 'remove' | 'openFolder'
 
 export function apply(ctx: Context) {
-	const form = ctx.configForms.get<Persona>('feiyu')
+	const form = ctx.configForms.get<Persona & { autoUpdate?: boolean }>('feiyu')
 	ctx.inject(['sessions', 'sidebarRight', 'sidebarRightTabs'], scope => {
 		const sidebar = scope.sidebarRight
 		const tabs = new Map<string, NonNullable<ReturnType<typeof sidebar.openTabIn>>>()
@@ -59,7 +67,6 @@ export function apply(ctx: Context) {
 	})
 	const button = { padding: '7px 14px', borderRadius: 6, border: '1px solid #8886', cursor: 'pointer', font: 'inherit' }
 	const accent = 'var(--dsw-alias-link, #1465cc)'
-	const toneKeys = Object.keys(tones) as (keyof typeof tones)[]
 	const keys = Object.keys(defaults) as (keyof Persona)[]
 
 	function Personality() {
@@ -71,7 +78,6 @@ export function apply(ctx: Context) {
 		const values = { ...original, ...changes }
 		const dirty = keys.filter(key => values[key] !== original[key])
 		const disabled = pending || state.status !== 'ready' || !state.writable
-		const preset = Object.values(presets).find(item => item.length === values.length && toneKeys.every(key => item[key] === values[key]))
 		function change(patch: Partial<Persona>) {
 			setChanges(previous => ({ ...previous, ...patch }))
 			setNotice('')
@@ -96,20 +102,12 @@ export function apply(ctx: Context) {
 			onSubmit={event => { event.preventDefault(); void save() }}>
 			<label style={row}><input type="checkbox" disabled={disabled} checked={values.enabled} onChange={event => change({ enabled: event.target.checked })} /><strong>吧友人格</strong></label>
 			{values.enabled && <fieldset disabled={disabled} style={{ display: 'grid', padding: 0, margin: 0, border: 0, gap: 16, minWidth: 0 }}>
-				<div style={row} role="group" aria-label="风格预设">
-					{Object.values(presets).map(({ name, ...profile }) => <button type="button" key={name} style={selected(preset?.name === name)} aria-pressed={preset?.name === name} onClick={() => change(profile)}>{name}</button>)}
-					{!preset && <span>自定义</span>}
-				</div>
 				<label style={row}>来源贴吧<input value={values.forum} maxLength={60} required onChange={event => change({ forum: event.target.value })}
 					style={{ flex: '1 1 150px', minWidth: 0, padding: 8, color: 'inherit', background: 'transparent', border: '1px solid #8886', borderRadius: 6 }} /></label>
-				{toneKeys.map(key => <label key={key} style={{ display: 'grid', gridTemplateColumns: '5em minmax(0,1fr) 3em', alignItems: 'center', gap: 8 }}>
-					{tones[key]}<input type="range" aria-label={tones[key]} style={{ width: '100%', minWidth: 0 }} min={0} max={100} step={5} value={values[key]} onChange={event => change({ [key]: event.target.valueAsNumber })} />
-					<span style={{ textAlign: 'right', fontVariantNumeric: 'tabular-nums' }}>{values[key]}</span>
-				</label>)}
 				<div style={row} role="group" aria-label="回复长度">回复长度
 					{(Object.keys(lengths) as Persona['length'][]).map(key => <button key={key} type="button" style={selected(values.length === key)} aria-pressed={values.length === key} onClick={() => change({ length: key })}>{lengths[key]}</button>)}
 				</div>
-							<label style={row}><input type="checkbox" checked={values.autoLearn} onChange={event => change({ autoLearn: event.target.checked })} />陪聊时自动从吧内帖子采样相关讨论</label>
+				<label style={row}><input type="checkbox" checked={values.autoLearn} onChange={event => change({ autoLearn: event.target.checked })} />自动检索知识库，未命中时从来源贴吧补采</label>
 			</fieldset>}
 			<div style={row}>
 				<button style={{ ...selected(true), opacity: disabled || !dirty.length ? 0.55 : 1 }} disabled={disabled || !dirty.length} type="submit">保存人格</button>
@@ -117,6 +115,90 @@ export function apply(ctx: Context) {
 				<span role="status">{notice}</span>
 			</div>
 		</form>
+	}
+
+	function LibraryPanel() {
+		const state = useSyncExternalStore(listener => form.subscribe(listener), () => form.getSnapshot())
+		const [info, setInfo] = useState<LibraryState>()
+		const [busy, setBusy] = useState(false)
+		const [error, setError] = useState('')
+		const [confirm, setConfirm] = useState<'clear' | 'remove'>()
+		const sequence = useRef(0)
+		const disabled = busy || state.status !== 'ready' || !state.writable
+		const automatic = state.value?.autoUpdate ?? true
+		async function request(operation: Operation) {
+			const current = ++sequence.current
+			if (operation !== 'status') setBusy(true)
+			try {
+				const response = await ctx.connection.rpc.call('/api', 'feiyuLibrary/manage', {
+					args: { operation, confirmation: info?.token ?? '' },
+				}, new AbortController().signal)
+				if (current !== sequence.current) return
+				if (!response.ok) throw new Error()
+				const next = response.value as LibraryState
+				setInfo(next)
+				if (operation !== 'status' || next.token !== info?.token) setConfirm(undefined)
+				setError('')
+			} catch {
+				if (current === sequence.current) setError(operation === 'openFolder' ? '无法打开 SQL 文件夹，请检查目录权限。' : '知识库操作失败，请刷新并检查插件状态。')
+			} finally {
+				if (current === sequence.current) setBusy(false)
+			}
+		}
+		useEffect(() => {
+			setConfirm(undefined)
+			if (state.status === 'ready') void request('status')
+			return () => { sequence.current++ }
+		}, [state.status, state.revision])
+		useEffect(() => {
+			if (busy || !info || confirm) return
+			const timer = setInterval(() => void request('status'), info.running ? 1500 : 30000)
+			return () => clearInterval(timer)
+		}, [info, busy, confirm])
+		async function toggle(value: boolean) {
+			setBusy(true)
+			try {
+				if (!await form.set('autoUpdate', value)) throw new Error()
+			} catch { setError('自动更新设置保存失败') } finally { setBusy(false) }
+		}
+		const row = { display: 'flex', gap: 10, flexWrap: 'wrap' as const, alignItems: 'center' }
+		const plain = { ...button, background: 'transparent', color: 'inherit' }
+		const danger = { ...plain, color: 'var(--dsw-alias-error, #c33b36)' }
+		const locked = disabled || !info || !!confirm
+		return <section style={{ display: 'grid', gap: 14, maxWidth: 520, paddingBlock: 16, borderTop: '1px solid #8884', accentColor: accent }}>
+			<div style={{ ...row, justifyContent: 'space-between' }}>
+				<strong style={{ overflowWrap: 'anywhere' }}>知识库 · {info?.bar ?? state.value?.forum ?? defaults.forum}</strong>
+				<div style={row}>
+					<button type="button" style={plain} disabled={locked} onClick={() => void request('openFolder')}>打开 SQL 文件夹</button>
+					<button type="button" style={plain} disabled={busy} onClick={() => void request('status')}>刷新统计</button>
+				</div>
+			</div>
+			{info && <>
+				<dl style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit,minmax(100px,1fr))', gap: 12, margin: 0 }}>
+					{Object.entries({ 帖子: info.threads, 楼层: info.floors, 楼中楼: info.replies, 整库占用: info.bytes < 1048576 ? `${Math.ceil(info.bytes / 1024)} KB` : `${(info.bytes / 1048576).toFixed(2)} MB` }).map(([label, value]) =>
+						<div key={label}><dt style={{ opacity: 0.75 }}>{label}</dt><dd style={{ margin: '4px 0 0', fontWeight: 600, fontVariantNumeric: 'tabular-nums' }}>{value}</dd></div>)}
+				</dl>
+				<small>{!info.configured ? '未配置 BDUSS' : info.updated ? `最近入库 ${new Date(info.updated).toLocaleString()}` : '当前吧暂无数据'}</small>
+				{info.running && <progress style={{ width: '100%' }} max={info.total || 1} value={info.total ? info.done : undefined} />}
+				{info.message && <div role="status">{info.message}{info.total > 0 && ` · ${info.done}/${info.total} · 写入 ${info.saved} · 跳过 ${info.failed}`}</div>}
+			</>}
+			<label style={row}><input type="checkbox" checked={automatic} disabled={disabled || !!confirm} onChange={event => void toggle(event.target.checked)} />每 30 分钟自动更新最新 30 帖</label>
+			<div style={row}>
+				{info?.running ? <button type="button" style={plain} disabled={locked} onClick={() => void request('stop')}>停止采集</button> : <>
+					<button type="button" style={{ ...button, background: accent, color: 'white', opacity: locked || !info?.configured ? 0.5 : 1 }} disabled={locked || !info?.configured} onClick={() => void request('collect')}>采集 100 帖</button>
+					<button type="button" style={plain} disabled={locked || !info?.configured} onClick={() => void request('update')}>更新 30 帖</button>
+				</>}
+			</div>
+			{confirm ? <div style={row} role="alert">
+				<span>{confirm === 'clear' ? `清空当前账号「${info?.bar}」的所有帖子？` : '永久删除所有账号、所有贴吧的本地数据库文件？'}{automatic && '自动更新仍会再次采集。'}</span>
+				<button type="button" style={plain} disabled={busy} onClick={() => setConfirm(undefined)}>取消</button>
+				<button type="button" style={danger} disabled={disabled || info?.running} onClick={() => void request(confirm)}>{confirm === 'clear' ? '确认清空' : '确认删除整库'}</button>
+			</div> : <div style={row}>
+				<button type="button" style={plain} disabled={locked || info?.running || !info?.threads} onClick={() => setConfirm('clear')}>清空当前吧</button>
+				<button type="button" style={danger} disabled={locked || info?.running || !info?.exists} onClick={() => setConfirm('remove')}>删除数据库</button>
+			</div>}
+			{error && <div role="alert">{error}</div>}
+		</section>
 	}
 
 	function Settings() {
@@ -159,7 +241,7 @@ export function apply(ctx: Context) {
 				<button style={{ ...button, color: 'inherit', background: 'transparent' }} disabled={disabled} type="button" onClick={() => void update(true)}>清除凭据</button>
 			</div>
 			<div role="status">{state.status === 'loading' ? '正在读取配置…' : state.status !== 'ready' || !state.writable ? '当前配置不可写，请检查插件是否启用。' : message}</div>
-		</form><Personality /></>
+		</form><Personality /><LibraryPanel /></>
 	}
 
 	ctx.effect(() => ctx.slots.inject('plugins.bundle.config', () => ctx.slots.register({

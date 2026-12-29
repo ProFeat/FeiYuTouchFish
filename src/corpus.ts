@@ -1,3 +1,11 @@
+import { createHash } from 'node:crypto'
+import { spawn } from 'node:child_process'
+import { once } from 'node:events'
+import { existsSync, mkdirSync, statSync, unlinkSync } from 'node:fs'
+import { homedir } from 'node:os'
+import { join, resolve } from 'node:path'
+import { DatabaseSync } from 'node:sqlite'
+import { setTimeout as delay } from 'node:timers/promises'
 import type { createTieba } from './tieba.ts'
 import { keywords } from './search.ts'
 
@@ -68,58 +76,198 @@ function exchanges(item: Sample, matches: (text: string) => boolean) {
   return candidates.sort((left, right) => score(right) - score(left)).slice(0, 2)
 }
 
+function collectAnswers(samples: Sample[], matches: (text: string) => boolean) {
+  type Answer = Omit<Sample, 'turns'> & { floor: number, prompt: string, reply: string }
+  const candidates: { score: number, answer: Answer }[] = []
+  const relevant: Sample[] = []
+  for (const item of samples) {
+    const { title, url, collectedAt } = item
+    const turns: Turn[] = []
+    for (const { floor, text, replies } of item.turns) {
+      const context = `${title} ${text}`
+      const direct = floor > 1 && matches(context)
+      const nested = replies.filter(reply => matches(`${context} ${reply}`))
+      if (!direct && !nested.length) continue
+      turns.push({ floor, text, replies: nested })
+      const add = (prompt: string, reply: string) => {
+        const question = /[?？]$|第几|多少|怎么|如何|[吗么]$/u.test(expression(reply))
+        const score = (matches(reply) ? 4 : matches(`${prompt} ${reply}`) ? 2 : 0)
+          + Number(prompt !== title) + Number(matches(title)) - Number(question) * 3
+        candidates.push({ score, answer: { title, url, collectedAt, floor, prompt, reply } })
+      }
+      if (direct) add(title, text)
+      for (const reply of nested) add(text, reply)
+    }
+    if (turns.length) relevant.push({ ...item, turns })
+  }
+  const seen = new Set<string>()
+  const answers = []
+  for (const { answer } of candidates.sort((left, right) => right.score - left.score)) {
+    if (seen.has(answer.reply)) continue
+    seen.add(answer.reply)
+    answers.push(answer)
+    if (answers.length === 15) break
+  }
+  return { answers, relevant }
+}
+
 function describe(samples: Sample[], topic: string) {
+  const matches = matcher(topic)
+  const { answers, relevant } = collectAnswers(samples, matches)
   const phrases = new Map<string, number>()
   let count = 0
   for (const item of samples) {
     const snippets = lines(item)
     count += snippets.length
+    if (topic) continue
     const parts = snippets.flatMap(text => expression(text).split(/[\s，。！？、,.!?；：]+/u))
     for (const part of new Set(parts)) {
       if (part.length >= 2 && part.length <= 10 && !filler.test(part)) phrases.set(part, (phrases.get(part) ?? 0) + 1)
     }
   }
-  const matches = matcher(topic)
-  const relevant = samples.filter(item => matches(item.title) ||
-    item.turns.some(turn => matches([item.title, turn.text, ...turn.replies].join(' '))))
   const styleExamples = []
-  for (const item of new Set([...relevant, ...samples])) {
+  const examples = topic && !answers.length ? samples : relevant
+  for (const item of examples) {
+    if (topic && answers.length) break
+    if (isGameRevenue(topic) && otherRevenue.test([item.title, ...lines(item)].join(' '))) continue
     const dialogue = exchanges(item, matches)
     if (dialogue.length) styleExamples.push({ url: item.url, dialogue })
     if (styleExamples.length === 5) break
   }
   return {
+    answers: topic ? answers : [],
     sampledThreads: samples.length, sampledMessages: count,
     repeatedAcrossThreads: [...phrases].filter(([, total]) => total > 1).sort((left, right) => right[1] - left[1]).slice(0, 10),
     styleExamples,
     matchingThreads: relevant.length,
-    discussions: relevant.slice(0, 5).map(item => ({ ...item, turns: item.turns.slice().sort((left, right) =>
-      Number(matches([item.title, right.text, ...right.replies].join(' '))) - Number(matches([item.title, left.text, ...left.replies].join(' '))),
-    ).slice(0, 5).sort((left, right) => left.floor - right.floor) })),
+    discussions: topic ? [] : relevant.slice(0, 5).map(item => ({ ...item, turns: item.turns.slice(0, 5) })),
   }
 }
 
-function matcher(topic: string) {
+function terms(topic: string) {
   const aliases: Record<string, string[]> = {
+    老库: ['老库', '库洛'],
+    库洛: ['老库', '库洛'],
+    库洛游戏: ['老库', '库洛'],
     鸣潮: ['鸣潮', '鸣朝', 'wuthering waves'],
     流水: ['流水', '畅销榜', '氪金榜', '收入榜', '营收'],
     流水榜: ['流水榜', '畅销榜', '氪金榜', '收入榜', '流水排名', '流水排行'],
     畅销榜: ['畅销榜', '流水榜', '收入榜', '氪金榜'],
     榜单: ['榜单', '流水榜', '畅销榜', '氪金榜', '收入榜', '排行榜'],
   }
-  const groups = topic.toLowerCase().split(/\s+/u).map(word => Object.hasOwn(aliases, word) ? aliases[word]! : [word])
+  const words = topic.toLowerCase().split(/\s+/u)
+  return words.map(word => Object.hasOwn(aliases, word) ? aliases[word]! : [word])
+}
+
+const otherRevenue = /直播(?:间|大赏|流水)|打赏|主播流水|礼物收入/u
+
+function isGameRevenue(topic: string) {
+  return /(?:^|\s)(流水榜?|营收|畅销榜)(?:\s|$)/u.test(topic) && !/直播|打赏|主播/u.test(topic)
+}
+
+function matcher(topic: string) {
+  const groups = terms(topic)
+  const gameRevenue = isGameRevenue(topic)
   return (text: string) => {
     const normalized = text.toLowerCase()
+    if (gameRevenue && otherRevenue.test(normalized)) return false
     return groups.every(group => group.some(word => normalized.includes(word)))
   }
 }
 
-export function createCorpus(client: Client) {
-  const forums = new Map<string, Map<string, Sample>>()
-  function save(name: string, store: Map<string, Sample>) {
-    while (store.size > 100) store.delete(store.keys().next().value!)
-    forums.set(name, store)
-    if (forums.size > 10) forums.delete(forums.keys().next().value!)
+let generation = 0
+
+export function createCorpus(client: Client, credential: string) {
+  const account = createHash('sha256').update(credential).digest('hex')
+  const directory = resolve(process.env.FEIYU_DATA_DIR || join(homedir(), '.feiyu'))
+  const file = join(directory, 'tieba.sqlite')
+  async function openFolder() {
+    mkdirSync(directory, { recursive: true, mode: 0o700 })
+    const manager = process.platform === 'win32' ? 'explorer.exe' : process.platform === 'darwin' ? 'open' : 'xdg-open'
+    const child = spawn(manager, [directory], { stdio: 'ignore' })
+    await once(child, 'spawn')
+    child.unref()
+  }
+  function database<Result>(action: (db: DatabaseSync) => Result) {
+    mkdirSync(directory, { recursive: true, mode: 0o700 })
+    const db = new DatabaseSync(file)
+    try {
+      db.exec(`PRAGMA busy_timeout=3000;
+        CREATE TABLE IF NOT EXISTS threads (
+          account TEXT, bar TEXT, url TEXT, collected TEXT, content TEXT, sample TEXT,
+          PRIMARY KEY(account, bar, url)
+        );
+        CREATE INDEX IF NOT EXISTS recent ON threads(account, bar, collected DESC)`)
+      return action(db)
+    } finally { db.close() }
+  }
+  function stats(bar: string) {
+    const empty = { threads: 0, floors: 0, replies: 0, bytes: 0, updated: '', exists: false }
+    if (!existsSync(file)) return empty
+    const totals = database(db => db.prepare(`SELECT count(DISTINCT url) AS threads, count(*) AS floors,
+      sum(json_array_length(turn.value, '$.replies')) AS replies, max(collected) AS updated
+      FROM threads, json_each(sample, '$.turns') AS turn WHERE account = ? AND bar = ?`).get(account, bar.trim())!)
+    return { threads: Number(totals.threads), floors: Number(totals.floors), replies: Number(totals.replies),
+      updated: String(totals.updated ?? ''), bytes: statSync(file).size, exists: true }
+  }
+  function clear(bar: string) {
+    generation++
+    if (existsSync(file)) database(db => db.prepare('DELETE FROM threads WHERE account = ? AND bar = ?').run(account, bar.trim()))
+  }
+  function remove() {
+    generation++
+    if (existsSync(file)) unlinkSync(file)
+  }
+  async function collect(bar: string, limit: 30 | 100, signal: AbortSignal, progress: (done: number, total: number, saved: number, failed: number) => void) {
+    const name = bar.trim()
+    const started = generation
+    const threads = (await client.list(name, 'latest', '', limit)).filter(thread => !adminTitle.test(thread.title))
+    let saved = 0
+    let failed = 0
+    progress(0, threads.length, saved, failed)
+    for (const [index, thread] of threads.entries()) {
+      if (index) await delay(500, undefined, { signal })
+      if (signal.aborted || started !== generation) return
+      let result
+      try { result = await sample(client, thread) } catch { result = undefined }
+      if (signal.aborted || started !== generation) return
+      if (result?.data.turns.length && !result.partial) {
+        save(name, [result.data])
+        saved++
+      } else failed++
+      progress(index + 1, threads.length, saved, failed)
+    }
+  }
+  function load(name: string, keyword: string) {
+    const store = new Map<string, Sample>()
+    if (!credential || !existsSync(file)) return store
+    database(db => {
+      const select = 'SELECT sample FROM threads WHERE account = ? AND bar = ?'
+      const add = (rows: Record<string, unknown>[]) => {
+        for (const row of rows) {
+          const item: Sample = JSON.parse(String(row.sample))
+          store.set(item.url, item)
+        }
+      }
+      if (keyword) {
+        const groups = terms(keyword)
+        const filter = groups.map(group => `(${group.map(() => 'instr(content, ?) > 0').join(' OR ')})`).join(' AND ')
+        add(db.prepare(`${select} AND ${filter} ORDER BY collected DESC LIMIT 200`).all(account, name, ...groups.flat()))
+      }
+      add(db.prepare(`${select} ORDER BY collected DESC LIMIT 30`).all(account, name))
+    })
+    return store
+  }
+  function save(name: string, samples: Sample[]) {
+    if (!credential) return
+    database(db => {
+      const insert = db.prepare('INSERT OR REPLACE INTO threads (account, bar, url, collected, content, sample) VALUES (?, ?, ?, ?, ?, ?)')
+      db.exec('BEGIN IMMEDIATE')
+      for (const item of samples) {
+        insert.run(account, name, item.url, item.collectedAt, [item.title, ...lines(item)].join(' ').toLowerCase(), JSON.stringify(item))
+      }
+      db.exec('COMMIT')
+    })
   }
   function remember(bar: string, title: string, url: string, posts: { floor: number, text: string }[]) {
     const name = bar.trim()
@@ -128,24 +276,23 @@ export function createCorpus(client: Client) {
     const turns = posts.map(post => ({ floor: post.floor, text: clean(post.text), replies: [] as string[] }))
       .filter(turn => conversational(turn.text))
     if (!turns.length) return
-    const store = forums.get(name) ?? new Map<string, Sample>()
-    const existing = store.get(url)
+    const existing = database(db => {
+      const row = db.prepare('SELECT sample FROM threads WHERE account = ? AND bar = ? AND url = ?').get(account, name, url)
+      return row ? JSON.parse(String(row.sample)) as Sample : undefined
+    })
     if (existing?.turns.some(turn => turn.replies.length)) return
-    store.delete(url)
-    store.set(url, { title: heading, url, collectedAt: new Date().toISOString(), turns })
-    save(name, store)
+    save(name, [{ title: heading, url, collectedAt: new Date().toISOString(), turns }])
   }
   async function lookup(bar: string, topic = '', refresh = false) {
+    const started = generation
     const name = bar.trim()
     const keyword = keywords(topic)
     if (!name || name.length > 60 || keyword.length > 80) throw new Error('Invalid forum or topic')
-    const store = forums.get(name) ?? new Map<string, Sample>()
-    const current = () => [...store.values()].reverse()
-    const recent = current().filter(item => Date.now() - Date.parse(item.collectedAt) < 300_000)
+    const store = load(name, keyword)
+    const current = () => [...store.values()].sort((left, right) => right.collectedAt.localeCompare(left.collectedAt))
     const previous = describe(current(), keyword)
-    if (!refresh && recent.length) {
-      const fresh = describe(recent, keyword)
-      if (fresh.matchingThreads) return { bar: name, cached: true, ...fresh }
+    if (!refresh && previous.matchingThreads && (keyword || current().some(item => Date.now() - Date.parse(item.collectedAt) < 300_000))) {
+      return { bar: name, cached: true, ...previous }
     }
     const received: Sample[] = []
     let incomplete = 0
@@ -184,15 +331,12 @@ export function createCorpus(client: Client) {
     }
     if (!received.length && !store.size && !keyword) throw new Error('No readable text from Tieba. Do not invent forum knowledge.')
     if (!received.length) return { bar: name, cached: !!store.size, stats, incomplete, warning: !stats.listed ? '列表为空' : !stats.eligible ? '过滤后无候选帖' : '未读到有效对话', ...previous }
-    for (const data of received.reverse()) {
-      store.delete(data.url)
-      store.set(data.url, data)
-    }
-    save(name, store)
+    if (started === generation) save(name, received)
+    for (const data of received) store.delete(data.url)
     stats.readable = received.length
-    const data = describe(current(), keyword)
+    const data = describe([...received, ...current()], keyword)
     const warning = keyword && !data.matchingThreads ? '未找到相关讨论，语气样本不能作为话题依据' : undefined
     return { bar: name, cached: false, stats, incomplete, warning, ...data }
   }
-  return { lookup, remember }
+  return { lookup, remember, collect, stats, clear, remove, openFolder, revision: () => generation }
 }

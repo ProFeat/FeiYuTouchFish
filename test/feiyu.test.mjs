@@ -3,16 +3,28 @@ import assert from 'node:assert/strict'
 import { EventEmitter } from 'node:events'
 import { Readable } from 'node:stream'
 import https from 'node:https'
+import childProcess from 'node:child_process'
 import { syncBuiltinESMExports } from 'node:module'
-import { readFileSync } from 'node:fs'
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { runInNewContext } from 'node:vm'
 import { apply, Config } from '../dist/index.js'
 
 const secret = 'feiyu-test-only'
 function fixture(context, pages, reply = '回复 :才第一天啊') {
-  const settings = { forum: '星穹铁道内鬼', enabled: true, memes: 0, length: 'long', autoLearn: false, bduss: secret }
+  const directory = mkdtempSync(join(tmpdir(), 'feiyu-'))
+  const previous = process.env.FEIYU_DATA_DIR
+  process.env.FEIYU_DATA_DIR = directory
+  context.after(() => {
+    if (previous === undefined) delete process.env.FEIYU_DATA_DIR
+    else process.env.FEIYU_DATA_DIR = previous
+    rmSync(directory, { recursive: true, force: true })
+  })
+  const settings = { forum: '星穹铁道内鬼', enabled: true, memes: 0, length: 'long', autoLearn: false, autoUpdate: true, bduss: secret }
   const tools = new Map()
-  apply({ tools: { register: tool => tools.set(tool.name, tool) } },
+  let library
+  apply({ provide(name, service) { if (name === 'feiyuLibrary') library = service }, effect(callback) { context.after(callback()) }, tools: { register: tool => tools.set(tool.name, tool) } },
     Object.fromEntries(Object.keys(settings).map(key => [key, { get: () => settings[key] }])))
   const run = (name, args) => tools.get(name).execute(args, {})
   const chat = async args => JSON.parse((await run('tieba_context', args)).split('\n')[1])
@@ -42,8 +54,75 @@ function fixture(context, pages, reply = '回复 :才第一天啊') {
   })
   syncBuiltinESMExports()
   context.after(() => { context.mock.restoreAll(); syncBuiltinESMExports() })
-  return { settings, tools, run, chat, paths }
+  return { settings, tools, run, chat, paths, library }
 }
+
+test('openFolder launches the file manager for the configured directory without creating a database', async context => {
+  const { library } = fixture(context)
+  const launch = context.mock.method(childProcess, 'spawn', () => {
+    const child = Object.assign(new EventEmitter(), { unref() {} })
+    queueMicrotask(() => child.emit('spawn'))
+    return child
+  })
+  syncBuiltinESMExports()
+  const initial = await library.manage('status', '')
+  const result = await library.manage('openFolder', initial.token)
+  assert.equal(result.exists, false)
+  assert.equal(launch.mock.callCount(), 1)
+  const [command, args] = launch.mock.calls[0].arguments
+  if (process.platform === 'win32') assert.equal(command, 'explorer.exe')
+  assert.deepEqual(args, [process.env.FEIYU_DATA_DIR])
+})
+
+test('library collects, updates, reports counts and guards destructive actions', async context => {
+  const { library, paths, settings, chat } = fixture(context, () => [{ id: '42', title: '鸣潮流水' }])
+  const initial = await library.manage('status', '')
+  assert.equal(initial.exists, false)
+  for (const [operation, pages] of [['collect', 7], ['update', 2]]) {
+    paths.length = 0
+    assert.equal((await library.manage(operation, initial.token)).running, true)
+    await new Promise(resolve => setImmediate(resolve))
+    const info = await library.manage('status', '')
+    assert.deepEqual([info.threads, info.floors, info.replies, info.saved], [1, 1, 1, 1])
+    assert.ok(info.bytes > 0)
+    assert.equal(paths.filter(path => path.endsWith('/frs/page')).length, pages)
+    assert.equal((await chat({ topic: '鸣潮 流水' })).cached, true)
+  }
+  settings.forum = '其他'
+  await assert.rejects(library.manage('clear', initial.token))
+  settings.forum = '星穹铁道内鬼'
+  const info = await library.manage('status', '')
+  const empty = await library.manage('clear', info.token)
+  assert.equal(empty.threads, 0)
+  assert.equal(empty.exists, true)
+  assert.equal((await library.manage('remove', empty.token)).exists, false)
+})
+
+test('scheduled updates respect the live switch and never overlap or restore a deleted database', async context => {
+  let tick
+  context.mock.method(globalThis, 'setInterval', (callback, milliseconds) => {
+    assert.equal(milliseconds, 30 * 60_000)
+    tick = callback
+    return { unref() {} }
+  })
+  const { library, settings, paths } = fixture(context, () => [{ id: '42', title: '鸣潮流水' }])
+  settings.autoUpdate = false
+  tick()
+  assert.equal(paths.length, 0)
+  settings.autoUpdate = true
+  tick()
+  tick()
+  await new Promise(resolve => setImmediate(resolve))
+  const info = await library.manage('status', '')
+  assert.equal(info.saved, 1)
+  assert.equal(paths.filter(path => path.endsWith('/frs/page')).length, 2)
+  tick()
+  await assert.rejects(library.manage('remove', info.token), /停止/)
+  await library.manage('stop', info.token)
+  await library.manage('remove', info.token)
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal((await library.manage('status', '')).exists, false)
+})
 
 test('DSH registration, credential isolation, pagination and content', async context => {
   const { settings, tools, run, paths } = fixture(context)
@@ -99,14 +178,16 @@ test('topic chat separates extra style samples from evidence and reuses the cach
   assert.equal(tools.get('tieba_context').output.render({}, 'sample')[0].text, 'sample')
   const guide = tools.get('tieba_context').guidance.text(['tieba_context'])
   assert.match(guide, /禁止轮询/)
-  assert.match(guide, /第一句就表态/)
+  assert.match(guide, /仅从真正回答用户问题的 reply 里取观点/)
+  assert.match(guide, /不要假设用户见过检索结果/)
   assert.deepEqual(paths, [...Array(7).fill('/c/f/frs/page'), '/c/f/pb/page', '/c/f/pb/floor', '/c/f/pb/page', '/c/f/pb/floor'])
   const follow = await chat({ topic: '鸣潮 流水' })
   assert.equal(follow.cached, true)
   assert.equal(follow.matchingThreads, 1)
-  assert.equal(follow.discussions[0].turns[0].replies[0], '才第一天啊')
-  assert.equal(follow.styleExamples.length, 2)
-  assert.equal(follow.discussions.length, 1)
+  assert.equal(follow.answers[0].reply, '才第一天啊')
+  assert.deepEqual(follow.styleExamples, [])
+  assert.deepEqual(follow.discussions, [])
+  assert.doesNotMatch(JSON.stringify(follow), /其他游戏/)
   assert.equal(paths.length, 11)
 })
 
@@ -118,10 +199,28 @@ test('topic chat ranks full matches on page seven and verifies partial titles wi
   const { chat, paths } = fixture(context, pages, '这期流水有来源吗')
   const data = await chat({ topic: '鸣潮 流水 下滑' })
   assert.deepEqual(data.stats, { listed: 100, eligible: 100, titleMatches: 1, entityMatches: 6, selected: 5, readable: 5 })
-  assert.equal(data.discussions.length, 5)
-  assert.equal(data.discussions[0].title, '鸣朝营收')
-  assert.equal(data.discussions[1].turns[0].replies[0], '这期流水有来源吗')
+  assert.equal(data.matchingThreads, 5)
+  assert.equal(data.answers[0].title, '鸣朝营收')
+  assert.equal(data.answers.filter(answer => answer.reply === '这期流水有来源吗').length, 1)
   assert.equal(paths.length, 17)
+})
+
+test('answers persist across sessions, exclude live gifts and retain the parent floor', async context => {
+  const { chat, paths, settings } = fixture(context, () => [
+    { id: '10', title: '鸣潮直播大赏流水' }, { id: '11', title: '鸣潮卡池流水' },
+  ])
+  const data = await chat({ topic: '鸣潮流水如何 评价' })
+  assert.equal(data.answers.length, 2)
+  assert.doesNotMatch(JSON.stringify(data), /直播大赏/)
+  assert.ok(data.answers.every(answer => answer.url.endsWith('/11')))
+  assert.equal(data.answers[0].reply, '才第一天啊')
+  assert.equal(data.answers[0].prompt, '开池第几天了 [呵呵]')
+  settings.bduss = undefined
+  assert.deepEqual((await chat({ topic: '鸣潮 流水' })).answers, [])
+  settings.bduss = secret
+  const count = paths.length
+  assert.deepEqual((await chat({ topic: '鸣潮 流水' })).answers, data.answers)
+  assert.equal(paths.length, count)
 })
 
 test('topic chat reports empty lists without claiming a cache hit', async context => {
@@ -144,9 +243,9 @@ test('verified linked floors inform follow-ups only in the same forum and accoun
   const follow = await chat({ topic: '鸣潮 流水' })
   assert.equal(follow.cached, true)
   assert.equal(follow.matchingThreads, 1)
-  assert.equal(follow.discussions[0].url, url)
-  assert.equal(follow.discussions[0].title, titles[0])
-  assert.deepEqual(follow.discussions[0].turns.map(turn => turn.floor), [3])
+  assert.equal(follow.answers[0].url, url)
+  assert.equal(follow.answers[0].title, titles[0])
+  assert.deepEqual(follow.answers.map(answer => answer.floor), [3])
   assert.equal((await chat({ bar: '其他', topic: '鸣潮' })).cached, false)
   settings.bduss = undefined
   assert.match(await run('tieba_read_links', { bar, links, titles }), /未读到正文/)
@@ -230,9 +329,9 @@ test('browser links are validated before fetching, deduplicated, capped and stri
 test('persona guidance responds to live settings without exposing credentials', context => {
   const { settings, tools } = fixture(context)
   const guide = () => tools.get('tieba_context').guidance.text(['tieba_context'])
-  assert.match(guide(), /不用梗/)
+  assert.doesNotMatch(guide(), /玩梗频率|抽象程度|庆功宴/)
   assert.match(guide(), /展开聊/)
-  assert.match(guide(), /不要为了学语气主动访问/)
+  assert.match(guide(), /不要主动检索贴吧/)
   assert.ok(!guide().includes(secret))
   settings.enabled = false
   assert.match(guide(), /人格已关闭/)
@@ -246,10 +345,10 @@ test('chat ignores moderation posts and filler and reuses only relevant history'
   assert.equal(paths.length, 6)
   assert.equal(data.matchingThreads, 1)
   assert.equal(data.search, undefined)
-  assert.equal(data.styleExamples[0].dialogue[0].floor, 3)
-  assert.equal(data.styleExamples[0].dialogue[0].reply, '才第一天啊')
+  assert.equal(data.answers[0].floor, 3)
+  assert.equal(data.answers[0].reply, '才第一天啊')
   assert.doesNotMatch(JSON.stringify(data.repeatedAcrossThreads), /呵呵|欢呼|支持|回复/)
-  assert.doesNotMatch(JSON.stringify(data.discussions), /吧规|预留/)
+  assert.doesNotMatch(JSON.stringify(data.answers), /吧规|预留/)
 })
 
 test('forum chat preserves nested context, counts across threads and isolates forums', async context => {

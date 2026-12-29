@@ -32,12 +32,13 @@
     }
   },
   "scripts": {
-    "build": "tsc --noEmit && esbuild src/index.ts --platform=node --format=esm --external:@deepseek-ai/* --outfile=dist/index.js --bundle",
+    "build": "tsc --noEmit && esbuild src/index.ts --target=node24 --platform=node --format=esm --external:@deepseek-ai/* --outfile=dist/index.js --bundle",
     "postbuild": "node scripts/client.mjs",
     "test": "npm run build && node --test test/*.test.mjs",
     "dsh": "node scripts/launch.mjs"
   },
   "peerDependencies": {
+    "@deepseek-ai/dsh-typert-protocol": "0.4.0-rc.1",
     "@deepseek-ai/dsh-tools": "0.4.0-rc.1",
     "@deepseek-ai/schemastery": "~3.21.0"
   },
