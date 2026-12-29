@@ -20,6 +20,17 @@ export function createTieba(secret: () => string, api = service) {
   }
 
   return {
+    async loggedIn(signal: AbortSignal) {
+      const response = await fetch('https://tieba.baidu.com/dc/common/tbs', {
+        headers: { Cookie: credential() }, redirect: 'error',
+        signal: AbortSignal.any([signal, AbortSignal.timeout(10_000)]),
+      })
+      if (!response.ok) throw new Error('Login check failed')
+      const data = await response.json() as { is_login?: number | string }
+      if (data.is_login === 0 || data.is_login === '0') return false
+      if (data.is_login === 1 || data.is_login === '1') return true
+      throw new Error('Unknown login status')
+    },
     async list(bar: string, sort: service.ThreadSortMode = 'latest', keyword = '', limit: 30 | 100 = 30) {
       const name = bar.trim()
       if (!name || name.length > 60 || !['latest', 'hot'].includes(sort)) throw new Error('Invalid forum or sort')

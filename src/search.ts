@@ -1,9 +1,5 @@
 export function keywords(topic: string) {
-  const text = topic.trim().replace(/^(?:如何评价|怎么看待|怎么看|聊聊|搜一下|查一下)\s*/u, '').replace(/[？?！!。]+$/u, '')
-  return text.replace(/鸣朝/gu, '鸣潮')
-    .replace(/^(?:评价一下|评价|点评)\s+|\s+(?:评价|点评|怎么看|怎么样|如何评价)$/gu, '')
-    .replace(/(流水榜|流水|畅销榜|榜单|强度|卡池|配队|剧情)\s*(?:下滑|下降|上涨|暴跌|掉了?|如何|怎么样)?$/u, ' $1')
-    .trim().replace(/\s+/gu, ' ') || topic.trim()
+  return topic.trim().replace(/\s+/gu, ' ')
 }
 
 const origin = 'https://tieba.baidu.com'

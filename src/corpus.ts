@@ -9,6 +9,7 @@ import { setTimeout as delay } from 'node:timers/promises'
 import type { createTieba } from './tieba.ts'
 import { keywords } from './search.ts'
 import { semanticIndex, type embed } from './semantic.ts'
+import { voiceProfile, type VoiceProfile } from './profile.ts'
 
 type Client = ReturnType<typeof createTieba>
 type Thread = Awaited<ReturnType<Client['list']>>[number]
@@ -123,7 +124,7 @@ function describe(samples: Sample[], query: ReturnType<typeof retrieval>, scores
   if (topic) {
     const matched = new Set(relevant.map(item => item.url))
     for (const item of samples) {
-      if (matched.has(item.url) || (isGameRevenue(topic) && otherRevenue.test([item.title, ...lines(item)].join(' ')))) continue
+      if (matched.has(item.url)) continue
       const semantic = scores.get(item.url)?.relevance ?? 0
       if (answers.length && semantic < 0.4) continue
       const opening = item.turns.find(turn => turn.floor === 1)?.text ?? ''
@@ -151,7 +152,6 @@ function describe(samples: Sample[], query: ReturnType<typeof retrieval>, scores
     .sort((left, right) => scores.get(right.url)!.tone - scores.get(left.url)!.tone)
     : topic ? (answers.length ? [] : samples) : relevant
   for (const item of examples) {
-    if (isGameRevenue(topic) && otherRevenue.test([item.title, ...lines(item)].join(' '))) continue
     const dialogue = exchanges(item, matches)
     if (dialogue.length) styleExamples.push({ url: item.url, dialogue })
     if (styleExamples.length === 5) break
@@ -167,12 +167,6 @@ function describe(samples: Sample[], query: ReturnType<typeof retrieval>, scores
   }
 }
 
-const otherRevenue = /直播(?:间|大赏|流水)|打赏|主播流水|礼物收入/u
-
-function isGameRevenue(topic: string) {
-  return /(?:^|\s)(流水榜?|营收|畅销榜)(?:\s|$)/u.test(topic) && !/直播|打赏|主播/u.test(topic)
-}
-
 function retrieval(topic: string, variants: string[]) {
   const phrases = topic ? [topic, ...variants.slice(0, 3).map(value => value.trim().slice(0, 80)).filter(Boolean)] : []
   const groups = phrases.map(phrase => phrase.normalize('NFKC').toLowerCase().split(/\s+/u))
@@ -181,11 +175,9 @@ function retrieval(topic: string, variants: string[]) {
     return chars.length > 2 && /^\p{Script=Han}+$/u.test(word)
       ? chars.slice(1).map((char, index) => chars[index]! + char) : [word]
   }))
-  const gameRevenue = isGameRevenue(topic)
   function score(text: string) {
     if (!topic) return 2
     const normalized = text.normalize('NFKC').toLowerCase()
-    if (gameRevenue && otherRevenue.test(normalized)) return 0
     if (groups.some(words => words.every(word => normalized.includes(word)))) return 2
     let hits = 0
     for (const part of fragments) if (normalized.includes(part)) hits++
@@ -196,7 +188,8 @@ function retrieval(topic: string, variants: string[]) {
 
 let generation = 0
 
-export function createCorpus(client: Client, credential: string, encode?: typeof embed) {
+export function createCorpus(client: Client, credential: string, encode?: typeof embed, limit = Number(process.env.FEIYU_MAX_THREADS)) {
+  const capacity = Number.isSafeInteger(limit) && limit > 0 ? limit : 5000
   const account = createHash('sha256').update(credential).digest('hex')
   const directory = resolve(process.env.FEIYU_DATA_DIR || join(homedir(), '.feiyu'))
   const file = join(directory, 'tieba.sqlite')
@@ -215,13 +208,19 @@ export function createCorpus(client: Client, credential: string, encode?: typeof
         PRAGMA foreign_keys=ON;
         CREATE TABLE IF NOT EXISTS threads (
           account TEXT, bar TEXT, url TEXT, collected TEXT, content TEXT, sample TEXT,
+          hits INTEGER NOT NULL DEFAULT 0, last_used TEXT,
           PRIMARY KEY(account, bar, url)
         );
         CREATE INDEX IF NOT EXISTS recent ON threads(account, bar, collected DESC)`)
+      const columns = db.prepare('PRAGMA table_info(threads)').all()
+      if (!columns.some(column => column.name === 'hits')) db.exec('ALTER TABLE threads ADD COLUMN hits INTEGER NOT NULL DEFAULT 0')
+      if (!columns.some(column => column.name === 'last_used')) db.exec('ALTER TABLE threads ADD COLUMN last_used TEXT')
       return action(db)
     } finally { db.close() }
   }
   const index = semanticIndex(database, account, encode)
+  const recent = new Map<string, { bar: string, expires: number, samples: Sample[] }>()
+  let writes = 0
   const indexing = new Map<string, Promise<void>>()
   const enabled = () => credential && process.env.FEIYU_SEMANTIC !== '0'
   function updateIndex(name: string) {
@@ -232,6 +231,20 @@ export function createCorpus(client: Client, credential: string, encode?: typeof
     const task = index.update(name, () => started === generation).finally(() => indexing.delete(key))
     indexing.set(key, task)
     return task
+  }
+  let cachedProfile: { name: string, revision: number, writes: number, value: VoiceProfile } | undefined
+  function profile(bar: string) {
+    const name = bar.trim()
+    if (!credential || !name || !existsSync(file)) return voiceProfile([])
+    if (cachedProfile?.name === name && cachedProfile.revision === generation && cachedProfile.writes === writes) return cachedProfile.value
+    const threads = database(db => db.prepare(`SELECT sample FROM threads WHERE account = ? AND bar = ?
+      ORDER BY collected DESC, rowid DESC LIMIT 100`).all(account, name).map(row => {
+      const item: Sample = JSON.parse(String(row.sample))
+      return item.turns.flatMap(turn => turn.floor === 1 ? turn.replies : [turn.text, ...turn.replies])
+    }))
+    const value = voiceProfile(threads)
+    cachedProfile = { name, revision: generation, writes, value }
+    return value
   }
   function stats(bar: string) {
     const empty = { threads: 0, floors: 0, replies: 0, bytes: 0, updated: '', exists: false }
@@ -244,10 +257,12 @@ export function createCorpus(client: Client, credential: string, encode?: typeof
   }
   function clear(bar: string) {
     generation++
+    recent.clear()
     if (existsSync(file)) database(db => db.prepare('DELETE FROM threads WHERE account = ? AND bar = ?').run(account, bar.trim()))
   }
   function remove() {
     generation++
+    recent.clear()
     if (existsSync(file)) unlinkSync(file)
   }
   async function collect(bar: string, limit: 30 | 100, signal: AbortSignal, progress: (done: number, total: number, saved: number, failed: number) => void) {
@@ -291,15 +306,32 @@ export function createCorpus(client: Client, credential: string, encode?: typeof
     return store
   }
   function save(name: string, samples: Sample[]) {
-    if (!credential) return
+    if (!credential) return []
+    const evicted = new Set<string>()
     database(db => {
-      const insert = db.prepare('INSERT OR REPLACE INTO threads (account, bar, url, collected, content, sample) VALUES (?, ?, ?, ?, ?, ?)')
+      const insert = db.prepare(`INSERT OR REPLACE INTO threads (account, bar, url, collected, content, sample, hits, last_used)
+        SELECT ?, ?, ?, ?, ?, ?, coalesce(max(hits), 0), max(last_used) FROM threads WHERE account = ? AND bar = ? AND url = ?`)
       db.exec('BEGIN IMMEDIATE')
       for (const item of samples) {
-        insert.run(account, name, item.url, item.collectedAt, [item.title, ...lines(item)].join(' ').toLowerCase(), JSON.stringify(item))
+        insert.run(account, name, item.url, item.collectedAt, [item.title, ...lines(item)].join(' ').toLowerCase(), JSON.stringify(item), account, name, item.url)
+      }
+      const count = db.prepare('SELECT count(*) AS total FROM threads WHERE account = ? AND bar = ?').get(account, name)!
+      const excess = Number(count.total) - capacity
+      if (excess > 0) {
+        const removed = db.prepare(`DELETE FROM threads WHERE rowid IN (
+          SELECT rowid FROM threads WHERE account = ? AND bar = ?
+          ORDER BY (min(20, json_array_length(sample, '$.turns') * 4) + min(10, length(content) / 50)
+            + min(40, hits * 8)
+            + max(0, 30 - max(0, julianday('now') - julianday(max(collected, coalesce(last_used, collected)))))) ASC,
+            collected ASC, rowid ASC LIMIT ?
+        ) RETURNING url`).all(account, name, excess)
+        for (const row of removed) evicted.add(String(row.url))
       }
       db.exec('COMMIT')
     })
+    writes++
+    for (const [key, entry] of recent) if (entry.bar === name) recent.delete(key)
+    return samples.filter(item => !evicted.has(item.url))
   }
   function remember(bar: string, title: string, url: string, posts: { floor: number, text: string }[]) {
     const name = bar.trim()
@@ -315,12 +347,49 @@ export function createCorpus(client: Client, credential: string, encode?: typeof
     if (existing?.turns.some(turn => turn.replies.length)) return
     save(name, [{ title: heading, url, collectedAt: new Date().toISOString(), turns }])
   }
-  async function lookup(bar: string, topic = '', refresh = false, variants: string[] = [], utterance = '') {
+  async function lookup(bar: string, topic = '', refresh = false, variants: string[] = [], utterance = '', sessionId = '') {
+    const revision = generation
+    const result = await retrieve(bar, topic, refresh, variants, utterance, sessionId)
+    if (credential && revision === generation && result.answers.length && existsSync(file)) {
+      const urls = [...new Set(result.answers.map(answer => answer.url))]
+      database(db => db.prepare(`UPDATE threads SET hits = hits + 1, last_used = ?
+        WHERE account = ? AND bar = ? AND url IN (SELECT value FROM json_each(?))`)
+        .run(new Date().toISOString(), account, result.bar, JSON.stringify(urls)))
+    }
+    const byThread = new Map<string, string[]>()
+    for (const { url, reply } of result.answers) {
+      const texts = byThread.get(url) ?? []
+      texts.push(reply)
+      byThread.set(url, texts)
+    }
+    return { ...result, profile: profile(result.bar), topicProfile: byThread.size ? voiceProfile([...byThread.values()]) : undefined }
+  }
+  async function retrieve(bar: string, topic: string, refresh: boolean, variants: string[], utterance: string, sessionId: string) {
     const started = generation
+    const snapshot = writes
     const name = bar.trim()
     const keyword = keywords(topic)
     if (!name || name.length > 60 || keyword.length > 80) throw new Error('Invalid forum or topic')
     const query = retrieval(keyword, variants)
+    const key = credential && sessionId && keyword ? JSON.stringify([sessionId, name]) : ''
+    const now = Date.now()
+    for (const [id, entry] of recent) if (entry.expires <= now) recent.delete(id)
+    const memory = recent.get(key)
+    if (memory && !refresh) {
+      const match = describe(memory.samples, query, new Map())
+      if (match.answers.length) {
+        recent.delete(key)
+        recent.set(key, memory)
+        return { bar: name, cached: true, shortTerm: true, semantic: 'inactive', ...match }
+      }
+    }
+    recent.delete(key)
+    function rememberAnswers(samples: Sample[], data: ReturnType<typeof describe>) {
+      if (!key || generation !== started || !data.answers.length) return
+      const urls = new Set(data.answers.map(answer => answer.url))
+      recent.set(key, { bar: name, expires: Date.now() + 300_000, samples: samples.filter(item => urls.has(item.url)) })
+      if (recent.size > 32) recent.delete(recent.keys().next().value!)
+    }
     const store = load(name, query)
     const scores: Scores = new Map()
     let semantic = 'inactive'
@@ -346,6 +415,7 @@ export function createCorpus(client: Client, credential: string, encode?: typeof
     const current = () => [...store.values()].sort((left, right) => right.collectedAt.localeCompare(left.collectedAt))
     const previous = { ...describe(current(), query, scores), semantic }
     if (!refresh && previous.matchingThreads && (keyword || current().some(item => Date.now() - Date.parse(item.collectedAt) < 300_000))) {
+      if (snapshot === writes) rememberAnswers(current(), previous)
       return { bar: name, cached: true, ...previous }
     }
     const received: Sample[] = []
@@ -386,8 +456,9 @@ export function createCorpus(client: Client, credential: string, encode?: typeof
     if (!received.length && !store.size && !keyword) throw new Error('No readable text from Tieba. Do not invent forum knowledge.')
     if (!received.length) return { bar: name, cached: !!store.size, stats, incomplete, warning: !stats.listed ? '列表为空' : !stats.eligible ? '过滤后无候选帖' : '未读到有效对话', ...previous }
     for (const data of received) scores.delete(data.url)
+    let retained: Sample[] = []
     if (started === generation) {
-      save(name, received)
+      retained = save(name, received)
       if (enabled()) {
         if (keyword && !store.size) await searchIndex()
         else void updateIndex(name).catch(() => {})
@@ -395,9 +466,11 @@ export function createCorpus(client: Client, credential: string, encode?: typeof
     }
     for (const data of received) store.delete(data.url)
     stats.readable = received.length
-    const data = describe([...received, ...current()], query, scores)
+    const samples = [...received, ...current()]
+    const data = describe(samples, query, scores)
+    if (writes === snapshot + 1 && retained.length) rememberAnswers(retained, data)
     const warning = keyword && !data.matchingThreads ? (data.related.length ? '仅找到候选原文，核对是否同一话题后再引用' : '未找到相关讨论，语气样本不能作为话题依据') : undefined
     return { bar: name, cached: false, stats, incomplete, warning, semantic, ...data }
   }
-  return { lookup, remember, collect, stats, clear, remove, openFolder, revision: () => generation }
+  return { lookup, remember, collect, stats, profile, clear, remove, openFolder, capacity, revision: () => generation }
 }

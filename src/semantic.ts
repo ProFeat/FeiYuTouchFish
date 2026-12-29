@@ -1,10 +1,38 @@
 import { homedir } from 'node:os'
 import { join } from 'node:path'
+import { setImmediate as yieldTurn } from 'node:timers/promises'
 import type { DatabaseSync } from 'node:sqlite'
 
 const model = 'Xenova/bge-small-zh-v1.5'
-const version = `${model}:q8:cls:1`
+const floatVersion = `${model}:q8:cls:1`
+const version = `${floatVersion}:int8`
 const dimensions = 512
+
+function quantize(vector: Float32Array) {
+  if (vector.length !== dimensions) throw new Error('Unexpected embedding dimensions')
+  let peak = 0
+  for (const value of vector) peak = Math.max(peak, Math.abs(value))
+  const bytes = Buffer.alloc(dimensions)
+  if (peak > 0) {
+    for (let index = 0; index < dimensions; index++) bytes.writeInt8(Math.round(vector[index]! * 127 / peak), index)
+  }
+  return bytes
+}
+
+function similarity(query: Float32Array) {
+  const norm = Math.hypot(...query)
+  return (blob: unknown) => {
+    if (!norm || !(blob instanceof Uint8Array) || blob.byteLength !== dimensions) return 0
+    const vector = new Int8Array(blob.buffer, blob.byteOffset, dimensions)
+    let dot = 0, squared = 0
+    for (let index = 0; index < dimensions; index++) {
+      const value = vector[index]!
+      dot += query[index]! * value
+      squared += value * value
+    }
+    return squared ? dot / (norm * Math.sqrt(squared)) : 0
+  }
+}
 
 async function load() {
   const { pipeline } = await import('@huggingface/transformers')
@@ -28,17 +56,37 @@ type Database = <Result>(action: (db: DatabaseSync) => Result) => Result
 
 export function semanticIndex(database: Database, account: string, encode = embed) {
   async function update(bar: string, active: () => boolean) {
+    let migrating = true
     while (active()) {
       const rows = database(db => {
         db.exec(`CREATE TABLE IF NOT EXISTS embeddings (
           account TEXT, bar TEXT, url TEXT, version TEXT, knowledge BLOB, style BLOB,
           PRIMARY KEY(account, bar, url),
           FOREIGN KEY(account, bar, url) REFERENCES threads(account, bar, url) ON DELETE CASCADE)`)
+        if (migrating) {
+          db.function('pack_vector', blob => {
+            if (!(blob instanceof Uint8Array)) throw new Error('Invalid embedding')
+            return quantize(new Float32Array(Uint8Array.from(blob).buffer))
+          })
+          const batch = 128
+          const converted = db.prepare(`UPDATE embeddings SET knowledge = pack_vector(knowledge),
+            style = pack_vector(style), version = ? WHERE rowid IN (
+              SELECT rowid FROM embeddings WHERE account = ? AND bar = ? AND version = ?
+                AND typeof(knowledge) = 'blob' AND typeof(style) = 'blob'
+                AND length(knowledge) = ? AND length(style) = ? LIMIT ?
+            )`).run(version, account, bar, floatVersion, dimensions * 4, dimensions * 4, batch)
+          migrating = converted.changes === batch
+          if (migrating) return
+        }
         return db.prepare(`SELECT url, sample FROM threads AS source WHERE account = ? AND bar = ?
           AND NOT EXISTS (SELECT 1 FROM embeddings AS saved WHERE saved.account = source.account
             AND saved.bar = source.bar AND saved.url = source.url AND saved.version = ?)
           ORDER BY collected DESC LIMIT 8`).all(account, bar, version)
       })
+      if (!rows) {
+        await yieldTurn()
+        continue
+      }
       if (!rows.length) return
       const texts = rows.flatMap(row => {
         const item: Thread = JSON.parse(String(row.sample))
@@ -53,8 +101,8 @@ export function semanticIndex(database: Database, account: string, encode = embe
         const insert = db.prepare(`INSERT OR REPLACE INTO embeddings (account,bar,url,version,knowledge,style)
           SELECT account,bar,url,?,?,? FROM threads WHERE account = ? AND bar = ? AND url = ? AND sample = ?`)
         db.exec('BEGIN IMMEDIATE')
-        rows.forEach((row, index) => insert.run(version, Buffer.from(vectors[index * 2]!.buffer as ArrayBuffer),
-          Buffer.from(vectors[index * 2 + 1]!.buffer as ArrayBuffer), account, bar, String(row.url), String(row.sample)))
+        rows.forEach((row, index) => insert.run(version, quantize(vectors[index * 2]!),
+          quantize(vectors[index * 2 + 1]!), account, bar, String(row.url), String(row.sample)))
         db.exec('COMMIT')
       })
     }
@@ -64,13 +112,6 @@ export function semanticIndex(database: Database, account: string, encode = embe
     const [knowledge, style] = await encode([`为这个句子生成表示以用于检索相关文章：${topic}`, utterance || topic])
     if (!active()) return []
     return database(db => {
-      const similarity = (query: Float32Array) => (blob: unknown) => {
-        if (!(blob instanceof Uint8Array) || blob.byteLength !== dimensions * 4) return 0
-        const vector = new Float32Array(blob.buffer.slice(blob.byteOffset, blob.byteOffset + blob.byteLength))
-        let sum = 0
-        for (let index = 0; index < dimensions; index++) sum += query[index]! * vector[index]!
-        return sum
-      }
       db.function('knowledge_score', similarity(knowledge!))
       db.function('style_score', similarity(style!))
       const select = `SELECT url, knowledge_score(knowledge) AS relevance, style_score(style) AS tone

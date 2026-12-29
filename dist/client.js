@@ -28,8 +28,7 @@ module.exports = __toCommonJS(client_exports);
 
 // src/search.ts
 function keywords(topic) {
-  const text = topic.trim().replace(/^(?:如何评价|怎么看待|怎么看|聊聊|搜一下|查一下)\s*/u, "").replace(/[？?！!。]+$/u, "");
-  return text.replace(/鸣朝/gu, "\u9E23\u6F6E").replace(/^(?:评价一下|评价|点评)\s+|\s+(?:评价|点评|怎么看|怎么样|如何评价)$/gu, "").replace(/(流水榜|流水|畅销榜|榜单|强度|卡池|配队|剧情)\s*(?:下滑|下降|上涨|暴跌|掉了?|如何|怎么样)?$/u, " $1").trim().replace(/\s+/gu, " ") || topic.trim();
+  return topic.trim().replace(/\s+/gu, " ");
 }
 var origin = "https://tieba.baidu.com";
 function searchUrl(bar, query) {
@@ -189,6 +188,42 @@ function apply(ctx) {
       }
     );
   }
+  async function manage(operation, confirmation = "") {
+    const response = await ctx.connection.rpc.call("/api", "feiyuLibrary/manage", {
+      args: { operation, confirmation }
+    }, new AbortController().signal);
+    if (!response.ok) throw new Error();
+    return response.value;
+  }
+  function ProfilePanel({ profile }) {
+    const rates = { \u542B\u95EE\u53F7: profile.questionRate, \u542B\u611F\u53F9\u53F7: profile.exclamationRate, \u542B\u8868\u60C5: profile.emojiRate };
+    return /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("section", { style: { display: "grid", gap: 10, borderTop: "1px solid #8884", paddingTop: 16 }, children: [
+      /* @__PURE__ */ (0, import_jsx_runtime.jsx)("strong", { children: "\u5427\u53CB\u4EBA\u683C\u753B\u50CF" }),
+      !profile.replies ? /* @__PURE__ */ (0, import_jsx_runtime.jsx)("small", { children: "\u6682\u65E0\u6709\u6548\u56DE\u590D" }) : /* @__PURE__ */ (0, import_jsx_runtime.jsxs)(import_jsx_runtime.Fragment, { children: [
+        /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("small", { children: [
+          "\u6700\u8FD1\u5165\u5E93 ",
+          profile.threads,
+          " \u5E16 \xB7 ",
+          profile.replies,
+          " \u6761\u56DE\u590D \xB7 \u5E73\u5747 ",
+          profile.averageLength,
+          " \u5B57"
+        ] }),
+        Object.entries(rates).map(([label, rate]) => /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", { style: { display: "grid", gridTemplateColumns: "5em minmax(0, 1fr) 4em", alignItems: "center", gap: 8 }, children: [
+          /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: label }),
+          /* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", { "aria-hidden": "true", style: { background: "#8883", height: 6, borderRadius: 3 }, children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", { style: { background: accent, width: `${rate}%`, height: "100%", borderRadius: 3 } }) }),
+          /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("span", { style: { textAlign: "right", fontVariantNumeric: "tabular-nums" }, children: [
+            rate,
+            "%"
+          ] })
+        ] }, label)),
+        Object.entries({ \u8DE8\u5E16\u8868\u8FBE: profile.phrases, \u5E38\u89C1\u8868\u60C5: profile.emojis, \u8FD1\u671F\u589E\u591A: profile.rising }).map(([label, values]) => values.length > 0 && /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", { style: { display: "grid", gridTemplateColumns: "5em 1fr", gap: 8 }, children: [
+          /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: label }),
+          /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { style: { overflowWrap: "anywhere" }, children: values.join(" \xB7 ") })
+        ] }, label))
+      ] })
+    ] });
+  }
   function LibraryPanel() {
     const state = (0, import_react.useSyncExternalStore)((listener) => form.subscribe(listener), () => form.getSnapshot());
     const [info, setInfo] = (0, import_react.useState)();
@@ -202,12 +237,8 @@ function apply(ctx) {
       const current = ++sequence.current;
       if (operation !== "status") setBusy(true);
       try {
-        const response = await ctx.connection.rpc.call("/api", "feiyuLibrary/manage", {
-          args: { operation, confirmation: info?.token ?? "" }
-        }, new AbortController().signal);
+        const next = await manage(operation, info?.token);
         if (current !== sequence.current) return;
-        if (!response.ok) throw new Error();
-        const next = response.value;
         setInfo(next);
         if (operation !== "status" || next.token !== info?.token) setConfirm(void 0);
         setError("");
@@ -255,7 +286,7 @@ function apply(ctx) {
         ] })
       ] }),
       info && /* @__PURE__ */ (0, import_jsx_runtime.jsxs)(import_jsx_runtime.Fragment, { children: [
-        /* @__PURE__ */ (0, import_jsx_runtime.jsx)("dl", { style: { display: "grid", gridTemplateColumns: "repeat(auto-fit,minmax(100px,1fr))", gap: 12, margin: 0 }, children: Object.entries({ \u5E16\u5B50: info.threads, \u697C\u5C42: info.floors, \u697C\u4E2D\u697C: info.replies, \u6574\u5E93\u5360\u7528: info.bytes < 1048576 ? `${Math.ceil(info.bytes / 1024)} KB` : `${(info.bytes / 1048576).toFixed(2)} MB` }).map(([label, value]) => /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", { children: [
+        /* @__PURE__ */ (0, import_jsx_runtime.jsx)("dl", { style: { display: "grid", gridTemplateColumns: "repeat(auto-fit,minmax(100px,1fr))", gap: 12, margin: 0 }, children: Object.entries({ "\u5E16\u5B50 / \u4E0A\u9650": `${info.threads} / ${info.capacity}`, \u697C\u5C42: info.floors, \u697C\u4E2D\u697C: info.replies, \u6574\u5E93\u5360\u7528: info.bytes < 1048576 ? `${Math.ceil(info.bytes / 1024)} KB` : `${(info.bytes / 1048576).toFixed(2)} MB` }).map(([label, value]) => /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", { children: [
           /* @__PURE__ */ (0, import_jsx_runtime.jsx)("dt", { style: { opacity: 0.75 }, children: label }),
           /* @__PURE__ */ (0, import_jsx_runtime.jsx)("dd", { style: { margin: "4px 0 0", fontWeight: 600, fontVariantNumeric: "tabular-nums" }, children: value })
         ] }, label)) }),
@@ -285,10 +316,12 @@ function apply(ctx) {
         /* @__PURE__ */ (0, import_jsx_runtime.jsx)("button", { type: "button", style: plain, disabled: locked || info?.running || !info?.threads, onClick: () => setConfirm("clear"), children: "\u6E05\u7A7A\u5F53\u524D\u5427" }),
         /* @__PURE__ */ (0, import_jsx_runtime.jsx)("button", { type: "button", style: danger, disabled: locked || info?.running || !info?.exists, onClick: () => setConfirm("remove"), children: "\u5220\u9664\u6570\u636E\u5E93" })
       ] }),
-      error && /* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", { role: "alert", children: error })
+      error && /* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", { role: "alert", children: error }),
+      info?.profile && /* @__PURE__ */ (0, import_jsx_runtime.jsx)(ProfilePanel, { profile: info.profile })
     ] });
   }
   function Settings() {
+    const [libraryRevision, setLibraryRevision] = (0, import_react.useState)(0);
     const state = (0, import_react.useSyncExternalStore)((listener) => form.subscribe(listener), () => form.getSnapshot());
     const [draft, setDraft] = (0, import_react.useState)("");
     const [busy, setBusy] = (0, import_react.useState)(false);
@@ -308,6 +341,16 @@ function apply(ctx) {
         if (!saved) throw new Error();
         setDraft("");
         setMessage(clear ? "\u5DF2\u6E05\u9664\u767B\u5F55\u51ED\u636E" : "\u5DF2\u4FDD\u5B58\u767B\u5F55\u51ED\u636E");
+        if (!clear) {
+          try {
+            const current = await manage("status");
+            if (!current.configured) throw new Error();
+            if (!current.threads && !current.running) await manage("initial", current.token);
+          } catch {
+            setMessage("\u51ED\u636E\u5DF2\u4FDD\u5B58\uFF0C\u672A\u80FD\u786E\u8BA4\u9996\u6B21\u91C7\u96C6\u72B6\u6001\uFF0C\u8BF7\u5237\u65B0\u77E5\u8BC6\u5E93\u7EDF\u8BA1\u3002");
+          }
+          setLibraryRevision((previous) => previous + 1);
+        }
       } catch {
         setMessage("\u8BBE\u7F6E\u66F4\u65B0\u5931\u8D25\uFF0C\u8BF7\u5237\u65B0\u63D2\u4EF6\u9875\u9762\u540E\u91CD\u8BD5\u3002");
       } finally {
@@ -352,7 +395,7 @@ function apply(ctx) {
         }
       ),
       /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Personality, {}),
-      /* @__PURE__ */ (0, import_jsx_runtime.jsx)(LibraryPanel, {})
+      /* @__PURE__ */ (0, import_jsx_runtime.jsx)(LibraryPanel, {}, libraryRevision)
     ] });
   }
   ctx.effect(() => ctx.slots.inject("plugins.bundle.config", () => ctx.slots.register({

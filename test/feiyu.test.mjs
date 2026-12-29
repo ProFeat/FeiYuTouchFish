@@ -8,9 +8,12 @@ import { syncBuiltinESMExports } from 'node:module'
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { DatabaseSync } from 'node:sqlite'
 import { runInNewContext } from 'node:vm'
 import { apply, Config } from '../dist/index.js'
 import { createCorpus } from '../src/corpus.ts'
+import { voiceProfile } from '../src/profile.ts'
+import { semanticIndex } from '../src/semantic.ts'
 
 const secret = 'feiyu-test-only'
 function fixture(context, pages, reply = '回复 :才第一天啊', opening = '本层预留给其他公告链接，请勿回复。') {
@@ -77,6 +80,40 @@ test('openFolder launches the file manager for the configured directory without 
   const [command, args] = launch.mock.calls[0].arguments
   if (process.platform === 'win32') assert.equal(command, 'explorer.exe')
   assert.deepEqual(args, [process.env.FEIYU_DATA_DIR])
+})
+
+test('initial collection after saving credentials only starts once for an empty forum', async context => {
+  const { library, paths, settings } = fixture(context, () => [{ id: '42', title: '鸣潮流水' }])
+  settings.bduss = undefined
+  const empty = await library.manage('status', '')
+  assert.equal((await library.manage('initial', empty.token)).running, false)
+  settings.bduss = secret
+  const { token } = await library.manage('status', '')
+  const login = context.mock.method(globalThis, 'fetch', (url, options) => {
+    assert.equal(url, 'https://tieba.baidu.com/dc/common/tbs')
+    assert.equal(options.headers.Cookie, `BDUSS=${secret}`)
+    return Response.json({ is_login: 1 })
+  })
+  assert.equal((await library.manage('initial', token)).running, true)
+  await library.manage('initial', token)
+  await new Promise(resolve => setImmediate(resolve))
+  const info = await library.manage('initial', token)
+  assert.equal(login.mock.callCount(), 1)
+  assert.equal(info.running, false)
+  assert.equal(info.saved, 1)
+  assert.equal(paths.filter(path => path.endsWith('/frs/page')).length, 7)
+})
+
+test('invalid login prevents initial collection', async context => {
+  const { library, paths } = fixture(context)
+  context.mock.method(globalThis, 'fetch', () => Response.json({ is_login: 0 }))
+  const { token } = await library.manage('status', '')
+  await library.manage('initial', token)
+  await new Promise(resolve => setImmediate(resolve))
+  const info = await library.manage('status', '')
+  assert.match(info.message, /BDUSS 无效/)
+  assert.equal(info.running, false)
+  assert.equal(paths.length, 0)
 })
 
 test('library collects, updates, reports counts and guards destructive actions', async context => {
@@ -156,7 +193,8 @@ test('without credentials chat stays quiet and explicit search still opens the s
   assert.equal(data.search, undefined)
   const search = JSON.parse(await run('tieba_search', { topic: '如何评价鸣朝？' }))
   assert.equal(search.status, 'sidebar_requested')
-  assert.equal(search.browserUrl, 'https://tieba.baidu.com/f/search/res?ie=utf-8&isnew=1&kw=%E6%98%9F%E7%A9%B9%E9%93%81%E9%81%93%E5%86%85%E9%AC%BC&qw=%E9%B8%A3%E6%BD%AE')
+  assert.equal(new URL(search.browserUrl).searchParams.get('qw'), '如何评价鸣朝？')
+  assert.equal(new URL(search.browserUrl).searchParams.get('kw'), settings.forum)
   assert.deepEqual(data.discussions, [])
   settings.bduss = secret
   const response = await run('tieba_search', { bar: '显卡', topic: 'A&B #1' })
@@ -168,6 +206,17 @@ test('without credentials chat stays quiet and explicit search still opens the s
   await assert.rejects(run('tieba_search', { topic: '  ' }))
   assert.equal(paths.length, 0)
   assert.equal(globalThis.fetch.mock.callCount(), 0)
+})
+
+test('forum lookup preserves names and directions unless an explicit variant is supplied', async context => {
+  fixture(context)
+  const corpus = createCorpus({ list: async () => [] }, secret)
+  corpus.remember('商户', '鸣潮 门店流水上涨', 'up', [{ floor: 2, text: '客流增加了' }])
+  corpus.remember('商户', '鸣朝 门店流水下滑', 'down', [{ floor: 2, text: '闭店装修' }])
+  assert.deepEqual((await corpus.lookup('商户', '鸣朝 流水下滑')).answers.map(item => item.url), ['down'])
+  assert.deepEqual((await corpus.lookup('商户', '鸣朝 流水上涨')).answers, [])
+  const expanded = await corpus.lookup('商户', '鸣朝 流水上涨', false, ['鸣潮 流水上涨'])
+  assert.deepEqual(expanded.answers.map(item => item.url), ['up'])
 })
 
 test('topic chat separates extra style samples from evidence and reuses the cache', async context => {
@@ -202,7 +251,7 @@ test('topic chat ranks full matches on page seven and verifies partial titles wi
     return { id: String(id), title: id === 100 ? '鸣朝营收' : id <= 6 ? '鸣潮卡池' : '其他话题', reply_num: 110 - id }
   })
   const { chat, paths } = fixture(context, pages, '这期流水有来源吗')
-  const data = await chat({ topic: '鸣潮 流水 下滑', variants: ['鸣朝 营收'] })
+  const data = await chat({ topic: '鸣潮 流水 下滑', variants: ['鸣朝 营收', '鸣潮 流水'] })
   assert.deepEqual(data.stats, { listed: 100, eligible: 100, titleMatches: 1, entityMatches: 6, selected: 5, readable: 5 })
   assert.equal(data.matchingThreads, 5)
   assert.equal(data.answers[0].title, '鸣朝营收')
@@ -210,11 +259,11 @@ test('topic chat ranks full matches on page seven and verifies partial titles wi
   assert.equal(paths.length, 17)
 })
 
-test('answers persist across sessions, exclude live gifts and retain the parent floor', async context => {
+test('explicit topic qualifiers separate similar discussions and retain the parent floor', async context => {
   const { chat, paths, settings } = fixture(context, () => [
     { id: '10', title: '鸣潮直播大赏流水' }, { id: '11', title: '鸣潮卡池流水' },
   ])
-  const data = await chat({ topic: '鸣潮流水如何 评价' })
+  const data = await chat({ topic: '鸣潮 卡池 流水' })
   assert.equal(data.answers.length, 2)
   assert.doesNotMatch(JSON.stringify(data), /直播大赏/)
   assert.ok(data.answers.every(answer => answer.url.endsWith('/11')))
@@ -224,8 +273,182 @@ test('answers persist across sessions, exclude live gifts and retain the parent 
   assert.deepEqual((await chat({ topic: '鸣潮 流水' })).answers, [])
   settings.bduss = secret
   const count = paths.length
-  assert.deepEqual((await chat({ topic: '鸣潮 流水' })).answers, data.answers)
+  assert.deepEqual((await chat({ topic: '鸣潮 卡池 流水' })).answers, data.answers)
+  assert.ok((await chat({ topic: '鸣潮 直播 流水' })).answers.some(answer => answer.url.endsWith('/10')))
   assert.equal(paths.length, count)
+})
+
+test('memory retention protects used and detailed posts across refreshes and isolates partitions', async context => {
+  fixture(context)
+  const client = { list: async () => [] }
+  const corpus = createCorpus(client, secret, undefined, 2)
+  const other = createCorpus(client, 'another-account', undefined, 2)
+  const short = [{ floor: 2, text: '明天开服' }]
+  other.remember('test', '其他账号', 'used', short)
+  corpus.remember('other', '其他贴吧', 'used', short)
+  corpus.remember('test', '开服时间', 'used', short)
+  assert.equal((await corpus.lookup('test', '开服时间')).answers[0].url, 'used')
+  corpus.remember('test', '开服时间', 'used', [{ floor: 2, text: '后天开服' }])
+  corpus.remember('test', '版本预告', 'long', [...short, { floor: 3, text: '下周更新新地图和新剧情' }])
+  corpus.remember('test', '抽卡结果', 'brief', short)
+  assert.equal(corpus.stats('test').threads, 2)
+  assert.equal((await corpus.lookup('test', '开服时间')).answers[0].reply, '后天开服')
+  assert.equal((await corpus.lookup('test', '版本预告')).answers[0].url, 'long')
+  assert.equal(corpus.stats('other').threads, 1)
+  assert.equal(other.stats('test').threads, 1)
+})
+
+test('memory retention upgrades old tables, counts unique answer hits and removes stale vectors', async context => {
+  let db
+  context.after(() => db?.close())
+  fixture(context)
+  process.env.FEIYU_SEMANTIC = '1'
+  const file = join(process.env.FEIYU_DATA_DIR, 'tieba.sqlite')
+  db = new DatabaseSync(file)
+  db.exec(`CREATE TABLE threads (account TEXT, bar TEXT, url TEXT, collected TEXT, content TEXT, sample TEXT,
+    PRIMARY KEY(account, bar, url))`)
+  const corpus = createCorpus({ list: async () => [] }, secret, async texts => texts.map(() => new Float32Array(512)), 2)
+  const posts = [{ floor: 2, text: '明天开服' }, { floor: 3, text: '后天才能开服' }]
+  corpus.remember('test', '开服时间', 'keep', posts)
+  corpus.remember('test', '版本预告', 'stale', posts)
+  db.exec(`UPDATE threads SET collected = '2020-01-01' WHERE url = 'stale'`)
+  const result = await corpus.lookup('test', '开服时间')
+  assert.equal(result.answers.length, 2)
+  assert.equal(db.prepare(`SELECT hits FROM threads WHERE url = 'keep'`).get().hits, 1)
+  assert.equal(db.prepare('SELECT count(*) AS total FROM embeddings').get().total, 2)
+  corpus.remember('test', '地图更新', 'new', posts.slice(0, 1))
+  assert.deepEqual(db.prepare('SELECT url FROM embeddings').all().map(row => row.url), ['keep'])
+  assert.deepEqual(db.prepare('SELECT url FROM threads ORDER BY url').all().map(row => row.url), ['keep', 'new'])
+})
+
+test('voice profile compares two equal batches and counts a phrase only once per thread', () => {
+  const threads = Array.from({ length: 100 }, (_, index) => index < 50 ? ['好家伙！', '好家伙！'] : ['不会吧？'])
+  threads[0].push('只出现一次', '只出现一次')
+  assert.deepEqual(voiceProfile(threads.slice(0, 99)).rising, [])
+  const profile = voiceProfile(threads)
+  assert.deepEqual(profile.rising, ['好家伙'])
+  assert.deepEqual(profile.phrases, ['好家伙', '不会吧'])
+  assert.equal(profile.questionRate, 33)
+  assert.equal(profile.exclamationRate, 66)
+  assert.deepEqual(voiceProfile([['HiFi2', '2026'], ['HiFi2', '2026']]).phrases, ['HiFi2'])
+})
+
+test('voice profile includes nested replies in library statistics and topic results', async context => {
+  const { library, chat, tools } = fixture(context, () => [{ id: '42', title: '鸣潮流水' }], '难道不是吗？[滑稽]')
+  const result = await chat({ topic: '鸣潮流水' })
+  const info = await library.manage('status', '')
+  assert.deepEqual(info.profile, result.profile)
+  assert.equal(info.profile.replies, 2)
+  assert.equal(info.profile.questionRate, 50)
+  assert.equal(result.topicProfile.replies, result.answers.length)
+  assert.match(tools.get('tieba_context').guidance.text(['tieba_context']), /topicProfile/)
+})
+
+test('voice profile learns from replies across distinct threads and follows edits and clearing', async context => {
+  fixture(context)
+  const corpus = createCorpus({ list: async () => [] }, secret)
+  const posts = [
+    { floor: 1, text: '主楼不算？' },
+    { floor: 2, text: '未来可期！[滑稽]' },
+    { floor: 3, text: '真的吗？' },
+  ]
+  corpus.remember('test', '版本讨论', 'one', posts)
+  assert.deepEqual(corpus.profile('test').phrases, [])
+  corpus.remember('test', '版本更新', 'two', posts)
+  const profile = corpus.profile('test')
+  assert.equal(profile.replies, 4)
+  assert.equal(profile.questionRate, 50)
+  assert.equal(profile.emojiRate, 50)
+  assert.ok(profile.phrases.includes('未来可期'))
+  assert.deepEqual(profile.emojis, ['[滑稽]'])
+  assert.equal(corpus.profile('other').replies, 0)
+  assert.equal(createCorpus({}, 'other').profile('test').replies, 0)
+  const result = await corpus.lookup('test', '版本')
+  assert.deepEqual(result.profile, profile)
+  corpus.remember('test', '版本更新', 'two', [{ floor: 2, text: '重新下载' }])
+  assert.deepEqual(corpus.profile('test').phrases, [])
+  corpus.clear('test')
+  assert.equal(corpus.profile('test').replies, 0)
+})
+
+test('short-term memory uses DSH session identity, expires and clears with the forum', async context => {
+  const { tools, library, settings } = fixture(context, () => [{ id: '42', title: '鸣潮流水' }])
+  const ask = async (id, bar = settings.forum) => JSON.parse((await tools.get('tieba_context').execute(
+    { topic: '鸣潮流水', bar }, id ? { agent: { id } } : {},
+  )).split('\n')[1])
+  const now = Date.now()
+  context.mock.method(Date, 'now', () => now)
+  assert.ok((await ask('one')).answers.length)
+  assert.equal((await ask('one')).shortTerm, true)
+  assert.ok(!(await ask('two')).shortTerm)
+  assert.ok(!(await ask('one', '其他吧')).shortTerm)
+  assert.ok(!(await ask()).shortTerm)
+  Date.now.mock.mockImplementation(() => now + 300_000)
+  assert.ok(!(await ask('one')).shortTerm)
+  assert.equal((await ask('one')).shortTerm, true)
+  const { token } = await library.manage('status', '')
+  await library.manage('clear', token)
+  assert.ok(!(await ask('one')).shortTerm)
+})
+
+test('short-term memory rechecks follow-ups and skips repeat embeddings only in the same session', async context => {
+  fixture(context)
+  process.env.FEIYU_SEMANTIC = '1'
+  let searches = 0
+  const corpus = createCorpus({ list: async () => [] }, secret, async texts => {
+    if (texts[0].startsWith('为这个句子')) searches++
+    return texts.map(() => new Float32Array(512))
+  })
+  corpus.remember('test', '新版本', 'news', [{ floor: 2, text: '明天开服' }, { floor: 3, text: '下周开放地图' }])
+  const ask = (topic, session, refresh = false) => corpus.lookup('test', topic, refresh, [], topic, session)
+  await ask('新版本', 'one')
+  const follow = await ask('新版本 地图', 'one')
+  assert.deepEqual(follow.answers.map(answer => answer.floor), [3])
+  assert.equal(searches, 1)
+  assert.equal(follow.shortTerm, true)
+  await ask('新版本 地图', 'two')
+  await ask('新版本 地图', 'two', true)
+  assert.equal(searches, 3)
+  corpus.remember('test', '新版本', 'news', [{ floor: 2, text: '地图延期' }])
+  assert.equal((await ask('新版本 地图', 'one')).answers[0].reply, '地图延期')
+  assert.equal(searches, 4)
+  assert.deepEqual((await ask('其他游戏', 'one')).answers, [])
+  assert.equal(searches, 5)
+})
+
+test('Int8 index converts legacy vectors without re-encoding and preserves signed cosine scores', async context => {
+  const db = new DatabaseSync(':memory:')
+  context.after(() => db.close())
+  db.exec(`CREATE TABLE threads (account TEXT, bar TEXT, url TEXT, collected TEXT, sample TEXT, PRIMARY KEY(account,bar,url))`)
+  const vector = Float32Array.from({ length: 512 }, (_, index) => Math.sin(index + 1) / 16)
+  const negative = vector.map(value => -value)
+  const zero = new Float32Array(512)
+  let encoded = 0
+  const index = semanticIndex(action => action(db), 'account', async texts => {
+    if (texts[0].startsWith('为这个句子')) return [vector, vector]
+    encoded += texts.length
+    return [zero, vector]
+  })
+  const active = () => true
+  await index.update('test', active)
+  for (const bar of ['test', 'other']) {
+    db.prepare('INSERT INTO threads VALUES (?, ?, ?, ?, ?)').run('account', bar, 'old', '2025', 'old')
+    db.prepare('INSERT INTO embeddings VALUES (?, ?, ?, ?, ?, ?)').run('account', bar, 'old',
+      'Xenova/bge-small-zh-v1.5:q8:cls:1', Buffer.from(vector.buffer), Buffer.from(negative.buffer))
+  }
+  db.prepare('INSERT INTO threads VALUES (?, ?, ?, ?, ?)').run('account', 'test', 'new', '2026', JSON.stringify({ title: 'new', turns: [] }))
+  await index.update('test', active)
+  await index.update('test', active)
+  assert.equal(encoded, 2)
+  const sizes = db.prepare('SELECT length(knowledge) + length(style) AS bytes FROM embeddings WHERE bar = ?')
+  assert.deepEqual(sizes.all('test').map(row => row.bytes), [1024, 1024])
+  assert.equal(sizes.get('other').bytes, 4096)
+  const rows = await index.search('test', 'query', '', active)
+  const old = rows.find(row => row.sample === 'old')
+  const fresh = rows.find(row => row.sample !== 'old')
+  assert.ok(Math.abs(old.relevance - 1) < 0.002 && Math.abs(old.tone + 1) < 0.002)
+  assert.equal(fresh.relevance, 0)
+  assert.ok(Math.abs(fresh.tone - 1) < 0.002)
 })
 
 test('semantic retrieval indexes existing posts, isolates style, invalidates edits and falls back offline', async context => {

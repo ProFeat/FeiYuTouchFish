@@ -8,16 +8,18 @@ import type {} from '@deepseek-ai/dsh-client-ui-plugin-manager/client'
 import type {} from '@deepseek-ai/dsh-client-ui-settings/client'
 import { useEffect, useRef, useState, useSyncExternalStore } from 'react'
 import { defaults, lengths, type Persona } from './persona.ts'
+import type { VoiceProfile } from './profile.ts'
 
 export const inject = ['slots', 'configForms', 'connection']
 
 type LibraryState = {
+	profile: VoiceProfile,
 	bar: string, token: string, message: string, updated: string,
-	threads: number, floors: number, replies: number, bytes: number,
+	threads: number, capacity: number, floors: number, replies: number, bytes: number,
 	done: number, total: number, saved: number, failed: number,
 	running: boolean, configured: boolean, exists: boolean,
 }
-type Operation = 'status' | 'collect' | 'update' | 'stop' | 'clear' | 'remove' | 'openFolder'
+type Operation = 'status' | 'initial' | 'collect' | 'update' | 'stop' | 'clear' | 'remove' | 'openFolder'
 
 export function apply(ctx: Context) {
 	const form = ctx.configForms.get<Persona & { autoUpdate?: boolean }>('feiyu')
@@ -117,6 +119,35 @@ export function apply(ctx: Context) {
 		</form>
 	}
 
+	async function manage(operation: Operation, confirmation = '') {
+		const response = await ctx.connection.rpc.call('/api', 'feiyuLibrary/manage', {
+			args: { operation, confirmation },
+		}, new AbortController().signal)
+		if (!response.ok) throw new Error()
+		return response.value as LibraryState
+	}
+
+	function ProfilePanel({ profile }: { profile: VoiceProfile }) {
+		const rates = { 含问号: profile.questionRate, 含感叹号: profile.exclamationRate, 含表情: profile.emojiRate }
+		return <section style={{ display: 'grid', gap: 10, borderTop: '1px solid #8884', paddingTop: 16 }}>
+			<strong>吧友人格画像</strong>
+			{!profile.replies ? <small>暂无有效回复</small> : <>
+				<small>最近入库 {profile.threads} 帖 · {profile.replies} 条回复 · 平均 {profile.averageLength} 字</small>
+				{Object.entries(rates).map(([label, rate]) => <div key={label} style={{ display: 'grid', gridTemplateColumns: '5em minmax(0, 1fr) 4em', alignItems: 'center', gap: 8 }}>
+					<span>{label}</span>
+					<div aria-hidden="true" style={{ background: '#8883', height: 6, borderRadius: 3 }}>
+						<div style={{ background: accent, width: `${rate}%`, height: '100%', borderRadius: 3 }} />
+					</div>
+					<span style={{ textAlign: 'right', fontVariantNumeric: 'tabular-nums' }}>{rate}%</span>
+				</div>)}
+				{Object.entries({ 跨帖表达: profile.phrases, 常见表情: profile.emojis, 近期增多: profile.rising }).map(([label, values]) =>
+					values.length > 0 && <div key={label} style={{ display: 'grid', gridTemplateColumns: '5em 1fr', gap: 8 }}>
+						<span>{label}</span><span style={{ overflowWrap: 'anywhere' }}>{values.join(' · ')}</span>
+					</div>)}
+			</>}
+		</section>
+	}
+
 	function LibraryPanel() {
 		const state = useSyncExternalStore(listener => form.subscribe(listener), () => form.getSnapshot())
 		const [info, setInfo] = useState<LibraryState>()
@@ -130,12 +161,8 @@ export function apply(ctx: Context) {
 			const current = ++sequence.current
 			if (operation !== 'status') setBusy(true)
 			try {
-				const response = await ctx.connection.rpc.call('/api', 'feiyuLibrary/manage', {
-					args: { operation, confirmation: info?.token ?? '' },
-				}, new AbortController().signal)
+				const next = await manage(operation, info?.token)
 				if (current !== sequence.current) return
-				if (!response.ok) throw new Error()
-				const next = response.value as LibraryState
 				setInfo(next)
 				if (operation !== 'status' || next.token !== info?.token) setConfirm(undefined)
 				setError('')
@@ -175,7 +202,7 @@ export function apply(ctx: Context) {
 			</div>
 			{info && <>
 				<dl style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit,minmax(100px,1fr))', gap: 12, margin: 0 }}>
-					{Object.entries({ 帖子: info.threads, 楼层: info.floors, 楼中楼: info.replies, 整库占用: info.bytes < 1048576 ? `${Math.ceil(info.bytes / 1024)} KB` : `${(info.bytes / 1048576).toFixed(2)} MB` }).map(([label, value]) =>
+					{Object.entries({ '帖子 / 上限': `${info.threads} / ${info.capacity}`, 楼层: info.floors, 楼中楼: info.replies, 整库占用: info.bytes < 1048576 ? `${Math.ceil(info.bytes / 1024)} KB` : `${(info.bytes / 1048576).toFixed(2)} MB` }).map(([label, value]) =>
 						<div key={label}><dt style={{ opacity: 0.75 }}>{label}</dt><dd style={{ margin: '4px 0 0', fontWeight: 600, fontVariantNumeric: 'tabular-nums' }}>{value}</dd></div>)}
 				</dl>
 				<small>{!info.configured ? '未配置 BDUSS' : info.updated ? `最近入库 ${new Date(info.updated).toLocaleString()}` : '当前吧暂无数据'}</small>
@@ -198,10 +225,12 @@ export function apply(ctx: Context) {
 				<button type="button" style={danger} disabled={locked || info?.running || !info?.exists} onClick={() => setConfirm('remove')}>删除数据库</button>
 			</div>}
 			{error && <div role="alert">{error}</div>}
+			{info?.profile && <ProfilePanel profile={info.profile} />}
 		</section>
 	}
 
 	function Settings() {
+		const [libraryRevision, setLibraryRevision] = useState(0)
 		const state = useSyncExternalStore(listener => form.subscribe(listener), () => form.getSnapshot())
 		const [draft, setDraft] = useState('')
 		const [busy, setBusy] = useState(false)
@@ -221,6 +250,16 @@ export function apply(ctx: Context) {
 				if (!saved) throw new Error()
 				setDraft('')
 				setMessage(clear ? '已清除登录凭据' : '已保存登录凭据')
+				if (!clear) {
+					try {
+						const current = await manage('status')
+						if (!current.configured) throw new Error()
+						if (!current.threads && !current.running) await manage('initial', current.token)
+					} catch {
+						setMessage('凭据已保存，未能确认首次采集状态，请刷新知识库统计。')
+					}
+					setLibraryRevision(previous => previous + 1)
+				}
 			} catch {
 				setMessage('设置更新失败，请刷新插件页面后重试。')
 			} finally {
@@ -241,7 +280,7 @@ export function apply(ctx: Context) {
 				<button style={{ ...button, color: 'inherit', background: 'transparent' }} disabled={disabled} type="button" onClick={() => void update(true)}>清除凭据</button>
 			</div>
 			<div role="status">{state.status === 'loading' ? '正在读取配置…' : state.status !== 'ready' || !state.writable ? '当前配置不可写，请检查插件是否启用。' : message}</div>
-		</form><Personality /><LibraryPanel /></>
+		</form><Personality /><LibraryPanel key={libraryRevision} /></>
 	}
 
 	ctx.effect(() => ctx.slots.inject('plugins.bundle.config', () => ctx.slots.register({
