@@ -10,13 +10,18 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { runInNewContext } from 'node:vm'
 import { apply, Config } from '../dist/index.js'
+import { createCorpus } from '../src/corpus.ts'
 
 const secret = 'feiyu-test-only'
-function fixture(context, pages, reply = '回复 :才第一天啊') {
+function fixture(context, pages, reply = '回复 :才第一天啊', opening = '本层预留给其他公告链接，请勿回复。') {
   const directory = mkdtempSync(join(tmpdir(), 'feiyu-'))
   const previous = process.env.FEIYU_DATA_DIR
+  const semantic = process.env.FEIYU_SEMANTIC
+  process.env.FEIYU_SEMANTIC = '0'
   process.env.FEIYU_DATA_DIR = directory
   context.after(() => {
+    if (semantic === undefined) delete process.env.FEIYU_SEMANTIC
+    else process.env.FEIYU_SEMANTIC = semantic
     if (previous === undefined) delete process.env.FEIYU_DATA_DIR
     else process.env.FEIYU_DATA_DIR = previous
     rmSync(directory, { recursive: true, force: true })
@@ -40,7 +45,7 @@ function fixture(context, pages, reply = '回复 :才第一天啊') {
         { id: '42', title: '鸣潮畅销榜下滑', reply_num: 9 }, { id: '18', title: '其他游戏流水榜' },
       ] },
       '/c/f/pb/page': { post_list: [
-        { id: '8', floor: 1, content: '本层预留给其他公告链接，请勿回复。', sub_post_number: 3 },
+        { id: '8', floor: 1, content: opening, sub_post_number: 3 },
         { id: '9', floor: 2, content: '支持 [欢呼]' },
         { id: '23', floor: 3, content: '开池第几天了 [呵呵]', sub_post_number: 2 },
       ] },
@@ -181,7 +186,7 @@ test('topic chat separates extra style samples from evidence and reuses the cach
   assert.match(guide, /仅从真正回答用户问题的 reply 里取观点/)
   assert.match(guide, /不要假设用户见过检索结果/)
   assert.deepEqual(paths, [...Array(7).fill('/c/f/frs/page'), '/c/f/pb/page', '/c/f/pb/floor', '/c/f/pb/page', '/c/f/pb/floor'])
-  const follow = await chat({ topic: '鸣潮 流水' })
+  const follow = await chat({ topic: '鸣潮 流水', variants: ['鸣潮 畅销榜'] })
   assert.equal(follow.cached, true)
   assert.equal(follow.matchingThreads, 1)
   assert.equal(follow.answers[0].reply, '才第一天啊')
@@ -197,7 +202,7 @@ test('topic chat ranks full matches on page seven and verifies partial titles wi
     return { id: String(id), title: id === 100 ? '鸣朝营收' : id <= 6 ? '鸣潮卡池' : '其他话题', reply_num: 110 - id }
   })
   const { chat, paths } = fixture(context, pages, '这期流水有来源吗')
-  const data = await chat({ topic: '鸣潮 流水 下滑' })
+  const data = await chat({ topic: '鸣潮 流水 下滑', variants: ['鸣朝 营收'] })
   assert.deepEqual(data.stats, { listed: 100, eligible: 100, titleMatches: 1, entityMatches: 6, selected: 5, readable: 5 })
   assert.equal(data.matchingThreads, 5)
   assert.equal(data.answers[0].title, '鸣朝营收')
@@ -223,6 +228,61 @@ test('answers persist across sessions, exclude live gifts and retain the parent 
   assert.equal(paths.length, count)
 })
 
+test('semantic retrieval indexes existing posts, isolates style, invalidates edits and falls back offline', async context => {
+  fixture(context)
+  const client = { list: async () => [] }
+  const original = createCorpus(client, secret)
+  original.remember('test', '即将停服', 'news', [{ floor: 2, text: '再见了' }])
+  original.remember('test', '今晚吃啥', 'food', [{ floor: 2, text: '面条' }])
+  process.env.FEIYU_SEMANTIC = '1'
+  let indexed = 0
+  const corpus = createCorpus(client, secret, async texts => {
+    if (!texts[0].startsWith('为这个句子')) indexed += texts.length / 2
+    return texts.map(text => {
+      const vector = new Float32Array(512)
+      vector[/吃|晚餐/u.test(text) ? 1 : 0] = 1
+      return vector
+    })
+  })
+  const result = await corpus.lookup('test', '还能玩多久', false, [], '晚餐推荐')
+  assert.equal(result.semantic, 'ready')
+  assert.deepEqual(result.answers, [])
+  assert.deepEqual(result.related.map(item => item.url), ['news'])
+  assert.equal(result.styleExamples[0].url, 'food')
+  const exact = await corpus.lookup('test', '停服', false, [], '晚餐推荐')
+  assert.equal(exact.answers[0].url, 'news')
+  assert.equal(exact.styleExamples[0].url, 'food')
+  assert.equal(indexed, 2)
+  corpus.remember('test', '吃点别的', 'news', [{ floor: 2, text: '饺子' }])
+  assert.deepEqual((await corpus.lookup('test', '还能玩多久')).related, [])
+  assert.equal(indexed, 3)
+  const offline = createCorpus(client, secret, async () => { throw new Error('offline') })
+  const fallback = await offline.lookup('test', '今晚吃啥')
+  assert.equal(fallback.semantic, 'fallback')
+  assert.equal(fallback.answers[0].reply, '面条')
+  corpus.clear('test')
+  assert.deepEqual((await corpus.lookup('test', '晚餐')).styleExamples, [])
+})
+
+test('topic chat distinguishes opening post matches from related context', async context => {
+  const opening = '[滑稽] 伊冯这货被罚1w了'
+  const { chat, run, settings, paths } = fixture(context, () => [], undefined, opening)
+  const bar = settings.forum
+  await run('tieba_read_links', { bar, links: ['https://tieba.baidu.com/p/42'], titles: ['还敢黑库叠吗'] })
+  const count = paths.length
+  const exact = await chat({ topic: '伊冯 被罚 1w' })
+  assert.equal(exact.answers[0].opening, opening)
+  assert.equal(exact.answers[0].floor, 3)
+  const rewritten = await chat({ topic: '伊冯 罚钱', variants: ['伊冯 罚'] })
+  assert.equal(rewritten.answers[0].opening, opening)
+  assert.equal(paths.length, count)
+  for (const topic of ['伊冯 罚钱', '伊冯 罚款', '如何评价 伊冯被罚钱']) {
+    const result = await chat({ topic })
+    assert.deepEqual(result.answers, [], topic)
+    assert.equal(result.related[0].turns[0].text, opening, topic)
+  }
+})
+
 test('topic chat reports empty lists without claiming a cache hit', async context => {
   const { chat, paths } = fixture(context, () => [])
   const data = await chat({ topic: '鸣潮 流水' })
@@ -240,7 +300,7 @@ test('verified linked floors inform follow-ups only in the same forum and accoun
   const titles = ['鸣潮畅销榜下滑', '重复结果']
   await assert.rejects(run('tieba_read_links', { bar, links, titles: ['错位'] }), /标题数量/)
   await run('tieba_read_links', { bar, links, titles })
-  const follow = await chat({ topic: '鸣潮 流水' })
+  const follow = await chat({ topic: '鸣潮 流水', variants: ['鸣潮 畅销榜'] })
   assert.equal(follow.cached, true)
   assert.equal(follow.matchingThreads, 1)
   assert.equal(follow.answers[0].url, url)
@@ -341,7 +401,7 @@ test('persona guidance responds to live settings without exposing credentials', 
 test('chat ignores moderation posts and filler and reuses only relevant history', async context => {
   const { paths, chat } = fixture(context)
   assert.equal((await chat({ bar: 'chat' })).sampledThreads, 2)
-  const data = await chat({ bar: 'chat', topic: '鸣朝 流水 掉' })
+  const data = await chat({ bar: 'chat', topic: '鸣朝 流水 掉', variants: ['鸣潮 畅销榜'] })
   assert.equal(paths.length, 6)
   assert.equal(data.matchingThreads, 1)
   assert.equal(data.search, undefined)

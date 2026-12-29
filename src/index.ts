@@ -126,11 +126,13 @@ export function apply(ctx: Context, config: Settings) {
     },
     parameters: {
       bar: { type: 'string', description: '用户指定的吧名，省略时使用设置中的人格来源贴吧' },
-      topic: { type: 'string', description: '只传主题实体及具体方面。如何评价鸣潮→鸣潮，鸣潮流水下滑→鸣潮 流水。不要加入“评价”等问句用词。' },
+      topic: { type: 'string', description: '用空格分隔原话中的主体、事件和关键细节，保留数字和专名。' },
+      utterance: { type: 'string', description: '保留用户本轮的原话和语气，用于匹配相似对话场景。' },
+      variants: { type: 'array', items: { type: 'string' }, description: '最多三种等义检索写法，每条都保留主体和所问方面，可用简称、口语或原话中的词根。不要猜测新事实。' },
       refresh: { type: 'boolean', description: 'Sample more threads on explicit request' },
     },
     timeoutMs: 120000, output,
-    execute: args => result(currentSession().corpus.lookup(args.bar ?? personality().forum, args.topic, args.refresh)),
+    execute: args => result(currentSession().corpus.lookup(args.bar ?? personality().forum, args.topic, args.refresh, args.variants, args.utterance)),
   }))
   ctx.tools.register(defineTool({
     name: 'tieba_search', description: '请求在当前会话右侧的 DSH 内置浏览器打开贴吧搜索，不返回网页正文。',

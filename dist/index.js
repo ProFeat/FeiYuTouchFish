@@ -329,10 +329,103 @@ import { createHash as createHash2 } from "node:crypto";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
 import { existsSync, mkdirSync, statSync, unlinkSync } from "node:fs";
-import { homedir } from "node:os";
-import { join, resolve } from "node:path";
+import { homedir as homedir2 } from "node:os";
+import { join as join2, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { setTimeout as delay } from "node:timers/promises";
+
+// src/semantic.ts
+import { homedir } from "node:os";
+import { join } from "node:path";
+var model = "Xenova/bge-small-zh-v1.5";
+var version = `${model}:q8:cls:1`;
+var dimensions = 512;
+async function load() {
+  const { pipeline } = await import("@huggingface/transformers");
+  return pipeline("feature-extraction", model, {
+    dtype: "q8",
+    device: "cpu",
+    cache_dir: join(homedir(), ".feiyu", "models")
+  });
+}
+var pending;
+async function embed(texts) {
+  pending ??= load().catch((error) => {
+    pending = void 0;
+    throw error;
+  });
+  const extract = await pending;
+  const output2 = await extract(texts, { pooling: "cls", normalize: true });
+  if (output2.dims[1] !== dimensions) throw new Error("Unexpected embedding dimensions");
+  const data = output2.data;
+  return texts.map((_, index) => data.slice(index * dimensions, (index + 1) * dimensions));
+}
+function semanticIndex(database, account, encode = embed) {
+  async function update(bar, active) {
+    while (active()) {
+      const rows = database((db) => {
+        db.exec(`CREATE TABLE IF NOT EXISTS embeddings (
+          account TEXT, bar TEXT, url TEXT, version TEXT, knowledge BLOB, style BLOB,
+          PRIMARY KEY(account, bar, url),
+          FOREIGN KEY(account, bar, url) REFERENCES threads(account, bar, url) ON DELETE CASCADE)`);
+        return db.prepare(`SELECT url, sample FROM threads AS source WHERE account = ? AND bar = ?
+          AND NOT EXISTS (SELECT 1 FROM embeddings AS saved WHERE saved.account = source.account
+            AND saved.bar = source.bar AND saved.url = source.url AND saved.version = ?)
+          ORDER BY collected DESC LIMIT 8`).all(account, bar, version);
+      });
+      if (!rows.length) return;
+      const texts = rows.flatMap((row) => {
+        const item = JSON.parse(String(row.sample));
+        const opening = item.turns.find((turn) => turn.floor === 1)?.text ?? "";
+        const prompt = item.turns.find((turn) => turn.replies.length)?.text ?? item.title;
+        const replies = item.turns.flatMap((turn) => turn.floor === 1 ? turn.replies : [turn.text, ...turn.replies]);
+        return [[item.title, opening, ...replies].join(" ").slice(0, 500), prompt];
+      });
+      const vectors = await encode(texts);
+      if (!active()) return;
+      database((db) => {
+        const insert = db.prepare(`INSERT OR REPLACE INTO embeddings (account,bar,url,version,knowledge,style)
+          SELECT account,bar,url,?,?,? FROM threads WHERE account = ? AND bar = ? AND url = ? AND sample = ?`);
+        db.exec("BEGIN IMMEDIATE");
+        rows.forEach((row, index) => insert.run(
+          version,
+          Buffer.from(vectors[index * 2].buffer),
+          Buffer.from(vectors[index * 2 + 1].buffer),
+          account,
+          bar,
+          String(row.url),
+          String(row.sample)
+        ));
+        db.exec("COMMIT");
+      });
+    }
+  }
+  async function search(bar, topic, utterance, active) {
+    const [knowledge, style] = await encode([`\u4E3A\u8FD9\u4E2A\u53E5\u5B50\u751F\u6210\u8868\u793A\u4EE5\u7528\u4E8E\u68C0\u7D22\u76F8\u5173\u6587\u7AE0\uFF1A${topic}`, utterance || topic]);
+    if (!active()) return [];
+    return database((db) => {
+      const similarity = (query) => (blob) => {
+        if (!(blob instanceof Uint8Array) || blob.byteLength !== dimensions * 4) return 0;
+        const vector = new Float32Array(blob.buffer.slice(blob.byteOffset, blob.byteOffset + blob.byteLength));
+        let sum = 0;
+        for (let index = 0; index < dimensions; index++) sum += query[index] * vector[index];
+        return sum;
+      };
+      db.function("knowledge_score", similarity(knowledge));
+      db.function("style_score", similarity(style));
+      const select = `SELECT url, knowledge_score(knowledge) AS relevance, style_score(style) AS tone
+        FROM embeddings WHERE account = ? AND bar = ? AND version = ?`;
+      return db.prepare(`WITH ranked AS MATERIALIZED (${select}),
+        facts AS (SELECT * FROM ranked ORDER BY relevance DESC LIMIT 20),
+        examples AS (SELECT * FROM ranked ORDER BY tone DESC LIMIT 10)
+        SELECT sample, relevance, tone FROM (SELECT * FROM facts UNION SELECT * FROM examples)
+        JOIN threads USING(url) WHERE account = ? AND bar = ?`).all(account, bar, version, account, bar);
+    });
+  }
+  return { update, search };
+}
+
+// src/corpus.ts
 var adminTitle = /^(?:【|\[)?(?:本吧|新版|最新)?[吧版]规|[吧版]规(?:与公告|汇总|公示|修订|及处罚)|吧务(?:公告|公示|招募)|举报申诉|申诉专[帖贴]|公告汇总|水楼签到|签到专[帖贴]/u;
 var adminLine = /本层预留|请勿回复|举报申诉专[帖贴]|省流摘要及补充说明|公告链接|本吧禁止|违反吧规/u;
 var filler = /^(?:支持|智齿|顶+|水|签到|打卡|回复|路过|前排|蹲|插眼|\+1|[\s\p{P}]+)$/u;
@@ -398,9 +491,11 @@ function collectAnswers(samples, matches) {
   const relevant = [];
   for (const item of samples) {
     const { title, url, collectedAt } = item;
+    const opening = item.turns.find((turn) => turn.floor === 1)?.text;
+    const subject = opening && opening !== title ? `${title} ${opening}` : title;
     const turns = [];
     for (const { floor, text, replies } of item.turns) {
-      const context = `${title} ${text}`;
+      const context = floor === 1 ? subject : `${subject} ${text}`;
       const direct = floor > 1 && matches(context);
       const nested = replies.filter((reply) => matches(`${context} ${reply}`));
       if (!direct && !nested.length) continue;
@@ -408,7 +503,7 @@ function collectAnswers(samples, matches) {
       const add = (prompt, reply) => {
         const question = /[?？]$|第几|多少|怎么|如何|[吗么]$/u.test(expression(reply));
         const score = (matches(reply) ? 4 : matches(`${prompt} ${reply}`) ? 2 : 0) + Number(prompt !== title) + Number(matches(title)) - Number(question) * 3;
-        candidates.push({ score, answer: { title, url, collectedAt, floor, prompt, reply } });
+        candidates.push({ score, answer: { title, url, collectedAt, floor, prompt, reply, ...opening && { opening } } });
       };
       if (direct) add(title, text);
       for (const reply of nested) add(text, reply);
@@ -425,9 +520,24 @@ function collectAnswers(samples, matches) {
   }
   return { answers, relevant };
 }
-function describe(samples, topic) {
-  const matches = matcher(topic);
+function describe(samples, query, scores) {
+  const { matches, score, topic } = query;
   const { answers, relevant } = collectAnswers(samples, matches);
+  const related = [];
+  if (topic) {
+    const matched = new Set(relevant.map((item) => item.url));
+    for (const item of samples) {
+      if (matched.has(item.url) || isGameRevenue(topic) && otherRevenue.test([item.title, ...lines(item)].join(" "))) continue;
+      const semantic = scores.get(item.url)?.relevance ?? 0;
+      if (answers.length && semantic < 0.4) continue;
+      const opening = item.turns.find((turn) => turn.floor === 1)?.text ?? "";
+      const ranked = item.turns.map((turn) => ({ turn, rank: score([item.title, opening, turn.text, ...turn.replies].join(" ")) })).filter((entry) => entry.rank > 0 || semantic >= 0.4).sort((left, right) => right.rank - left.rank);
+      if (!ranked.length) continue;
+      const turns = ranked.slice(0, 4).map((entry) => entry.turn).sort((left, right) => left.floor - right.floor);
+      related.push({ ...item, opening, turns, rank: ranked[0].rank + Math.max(0, semantic) });
+    }
+    related.sort((left, right) => right.rank - left.rank);
+  }
   const phrases = /* @__PURE__ */ new Map();
   let count = 0;
   for (const item of samples) {
@@ -440,9 +550,8 @@ function describe(samples, topic) {
     }
   }
   const styleExamples = [];
-  const examples = topic && !answers.length ? samples : relevant;
+  const examples = scores.size ? samples.filter((item) => scores.has(item.url)).sort((left, right) => scores.get(right.url).tone - scores.get(left.url).tone) : topic ? answers.length ? [] : samples : relevant;
   for (const item of examples) {
-    if (topic && answers.length) break;
     if (isGameRevenue(topic) && otherRevenue.test([item.title, ...lines(item)].join(" "))) continue;
     const dialogue = exchanges(item, matches);
     if (dialogue.length) styleExamples.push({ url: item.url, dialogue });
@@ -450,6 +559,7 @@ function describe(samples, topic) {
   }
   return {
     answers: topic ? answers : [],
+    related: related.slice(0, 5),
     sampledThreads: samples.length,
     sampledMessages: count,
     repeatedAcrossThreads: [...phrases].filter(([, total]) => total > 1).sort((left, right) => right[1] - left[1]).slice(0, 10),
@@ -458,38 +568,34 @@ function describe(samples, topic) {
     discussions: topic ? [] : relevant.slice(0, 5).map((item) => ({ ...item, turns: item.turns.slice(0, 5) }))
   };
 }
-function terms(topic) {
-  const aliases = {
-    \u8001\u5E93: ["\u8001\u5E93", "\u5E93\u6D1B"],
-    \u5E93\u6D1B: ["\u8001\u5E93", "\u5E93\u6D1B"],
-    \u5E93\u6D1B\u6E38\u620F: ["\u8001\u5E93", "\u5E93\u6D1B"],
-    \u9E23\u6F6E: ["\u9E23\u6F6E", "\u9E23\u671D", "wuthering waves"],
-    \u6D41\u6C34: ["\u6D41\u6C34", "\u7545\u9500\u699C", "\u6C2A\u91D1\u699C", "\u6536\u5165\u699C", "\u8425\u6536"],
-    \u6D41\u6C34\u699C: ["\u6D41\u6C34\u699C", "\u7545\u9500\u699C", "\u6C2A\u91D1\u699C", "\u6536\u5165\u699C", "\u6D41\u6C34\u6392\u540D", "\u6D41\u6C34\u6392\u884C"],
-    \u7545\u9500\u699C: ["\u7545\u9500\u699C", "\u6D41\u6C34\u699C", "\u6536\u5165\u699C", "\u6C2A\u91D1\u699C"],
-    \u699C\u5355: ["\u699C\u5355", "\u6D41\u6C34\u699C", "\u7545\u9500\u699C", "\u6C2A\u91D1\u699C", "\u6536\u5165\u699C", "\u6392\u884C\u699C"]
-  };
-  const words = topic.toLowerCase().split(/\s+/u);
-  return words.map((word) => Object.hasOwn(aliases, word) ? aliases[word] : [word]);
-}
 var otherRevenue = /直播(?:间|大赏|流水)|打赏|主播流水|礼物收入/u;
 function isGameRevenue(topic) {
   return /(?:^|\s)(流水榜?|营收|畅销榜)(?:\s|$)/u.test(topic) && !/直播|打赏|主播/u.test(topic);
 }
-function matcher(topic) {
-  const groups = terms(topic);
+function retrieval(topic, variants) {
+  const phrases = topic ? [topic, ...variants.slice(0, 3).map((value) => value.trim().slice(0, 80)).filter(Boolean)] : [];
+  const groups = phrases.map((phrase) => phrase.normalize("NFKC").toLowerCase().split(/\s+/u));
+  const fragments = new Set(groups.flat().flatMap((word) => {
+    const chars = Array.from(word);
+    return chars.length > 2 && new RegExp("^\\p{Script=Han}+$", "u").test(word) ? chars.slice(1).map((char, index) => chars[index] + char) : [word];
+  }));
   const gameRevenue = isGameRevenue(topic);
-  return (text) => {
-    const normalized = text.toLowerCase();
-    if (gameRevenue && otherRevenue.test(normalized)) return false;
-    return groups.every((group) => group.some((word) => normalized.includes(word)));
-  };
+  function score(text) {
+    if (!topic) return 2;
+    const normalized = text.normalize("NFKC").toLowerCase();
+    if (gameRevenue && otherRevenue.test(normalized)) return 0;
+    if (groups.some((words) => words.every((word) => normalized.includes(word)))) return 2;
+    let hits = 0;
+    for (const part of fragments) if (normalized.includes(part)) hits++;
+    return hits / fragments.size;
+  }
+  return { topic, score, matches: (text) => score(text) === 2 };
 }
 var generation = 0;
-function createCorpus(client, credential) {
+function createCorpus(client, credential, encode) {
   const account = createHash2("sha256").update(credential).digest("hex");
-  const directory = resolve(process.env.FEIYU_DATA_DIR || join(homedir(), ".feiyu"));
-  const file = join(directory, "tieba.sqlite");
+  const directory = resolve(process.env.FEIYU_DATA_DIR || join2(homedir2(), ".feiyu"));
+  const file = join2(directory, "tieba.sqlite");
   async function openFolder() {
     mkdirSync(directory, { recursive: true, mode: 448 });
     const manager = process.platform === "win32" ? "explorer.exe" : process.platform === "darwin" ? "open" : "xdg-open";
@@ -502,6 +608,7 @@ function createCorpus(client, credential) {
     const db = new DatabaseSync(file);
     try {
       db.exec(`PRAGMA busy_timeout=3000;
+        PRAGMA foreign_keys=ON;
         CREATE TABLE IF NOT EXISTS threads (
           account TEXT, bar TEXT, url TEXT, collected TEXT, content TEXT, sample TEXT,
           PRIMARY KEY(account, bar, url)
@@ -511,6 +618,18 @@ function createCorpus(client, credential) {
     } finally {
       db.close();
     }
+  }
+  const index = semanticIndex(database, account, encode);
+  const indexing = /* @__PURE__ */ new Map();
+  const enabled = () => credential && process.env.FEIYU_SEMANTIC !== "0";
+  function updateIndex(name) {
+    const started = generation;
+    const key = `${started}:${name}`;
+    const running = indexing.get(key);
+    if (running) return running;
+    const task = index.update(name, () => started === generation).finally(() => indexing.delete(key));
+    indexing.set(key, task);
+    return task;
   }
   function stats(bar) {
     const empty = { threads: 0, floors: 0, replies: 0, bytes: 0, updated: "", exists: false };
@@ -542,8 +661,8 @@ function createCorpus(client, credential) {
     let saved = 0;
     let failed = 0;
     progress(0, threads.length, saved, failed);
-    for (const [index, thread] of threads.entries()) {
-      if (index) await delay(500, void 0, { signal });
+    for (const [index2, thread] of threads.entries()) {
+      if (index2) await delay(500, void 0, { signal });
       if (signal.aborted || started !== generation) return;
       let result2;
       try {
@@ -556,10 +675,12 @@ function createCorpus(client, credential) {
         save(name, [result2.data]);
         saved++;
       } else failed++;
-      progress(index + 1, threads.length, saved, failed);
+      progress(index2 + 1, threads.length, saved, failed);
     }
+    if (saved && enabled()) void updateIndex(name).catch(() => {
+    });
   }
-  function load(name, keyword) {
+  function load2(name, query) {
     const store = /* @__PURE__ */ new Map();
     if (!credential || !existsSync(file)) return store;
     database((db) => {
@@ -570,10 +691,9 @@ function createCorpus(client, credential) {
           store.set(item.url, item);
         }
       };
-      if (keyword) {
-        const groups = terms(keyword);
-        const filter = groups.map((group) => `(${group.map(() => "instr(content, ?) > 0").join(" OR ")})`).join(" AND ");
-        add(db.prepare(`${select} AND ${filter} ORDER BY collected DESC LIMIT 200`).all(account, name, ...groups.flat()));
+      if (query.topic) {
+        db.function("relevance", (value) => query.score(String(value)));
+        add(db.prepare(`${select} AND relevance(content) > 0 ORDER BY relevance(content) DESC, collected DESC LIMIT 200`).all(account, name));
       }
       add(db.prepare(`${select} ORDER BY collected DESC LIMIT 30`).all(account, name));
     });
@@ -603,14 +723,40 @@ function createCorpus(client, credential) {
     if (existing?.turns.some((turn) => turn.replies.length)) return;
     save(name, [{ title: heading, url, collectedAt: (/* @__PURE__ */ new Date()).toISOString(), turns }]);
   }
-  async function lookup(bar, topic = "", refresh = false) {
+  async function lookup(bar, topic = "", refresh = false, variants = [], utterance = "") {
     const started = generation;
     const name = bar.trim();
     const keyword = keywords(topic);
     if (!name || name.length > 60 || keyword.length > 80) throw new Error("Invalid forum or topic");
-    const store = load(name, keyword);
+    const query = retrieval(keyword, variants);
+    const store = load2(name, query);
+    const scores = /* @__PURE__ */ new Map();
+    let semantic = "inactive";
+    async function searchIndex() {
+      let timer;
+      try {
+        const lookupVectors = async () => {
+          await updateIndex(name);
+          return index.search(name, keyword, utterance.slice(0, 220), () => started === generation);
+        };
+        const rows = await Promise.race([lookupVectors(), new Promise((_, reject) => {
+          timer = setTimeout(() => reject(new Error("Index pending")), 5e3);
+        })]);
+        for (const row of rows) {
+          const item = JSON.parse(String(row.sample));
+          store.set(item.url, item);
+          scores.set(item.url, { relevance: Number(row.relevance), tone: Number(row.tone) });
+        }
+        semantic = "ready";
+      } catch {
+        semantic = "fallback";
+      } finally {
+        clearTimeout(timer);
+      }
+    }
+    if (keyword && store.size && enabled()) await searchIndex();
     const current = () => [...store.values()].sort((left, right) => right.collectedAt.localeCompare(left.collectedAt));
-    const previous = describe(current(), keyword);
+    const previous = { ...describe(current(), query, scores), semantic };
     if (!refresh && previous.matchingThreads && (keyword || current().some((item) => Date.now() - Date.parse(item.collectedAt) < 3e5))) {
       return { bar: name, cached: true, ...previous };
     }
@@ -622,10 +768,9 @@ function createCorpus(client, credential) {
       const threads = listed.filter((thread) => !adminTitle.test(thread.title));
       stats2.listed = listed.length;
       stats2.eligible = threads.length;
-      const matches = matcher(keyword);
-      const entity = matcher(keyword.split(" ")[0] ?? "");
+      const { matches, score } = query;
       const exact = keyword ? threads.filter((thread) => matches(thread.title)) : [];
-      const related = keyword ? threads.filter((thread) => entity(thread.title) && !matches(thread.title)) : [];
+      const related = keyword ? threads.filter((thread) => score(thread.title) > 0 && !matches(thread.title)).sort((left, right) => score(right.title) - score(left.title)) : [];
       stats2.titleMatches = exact.length;
       stats2.entityMatches = related.length;
       const unseen = threads.filter((thread) => !store.has(thread.url));
@@ -653,12 +798,20 @@ function createCorpus(client, credential) {
     }
     if (!received.length && !store.size && !keyword) throw new Error("No readable text from Tieba. Do not invent forum knowledge.");
     if (!received.length) return { bar: name, cached: !!store.size, stats: stats2, incomplete, warning: !stats2.listed ? "\u5217\u8868\u4E3A\u7A7A" : !stats2.eligible ? "\u8FC7\u6EE4\u540E\u65E0\u5019\u9009\u5E16" : "\u672A\u8BFB\u5230\u6709\u6548\u5BF9\u8BDD", ...previous };
-    if (started === generation) save(name, received);
+    for (const data2 of received) scores.delete(data2.url);
+    if (started === generation) {
+      save(name, received);
+      if (enabled()) {
+        if (keyword && !store.size) await searchIndex();
+        else void updateIndex(name).catch(() => {
+        });
+      }
+    }
     for (const data2 of received) store.delete(data2.url);
     stats2.readable = received.length;
-    const data = describe([...received, ...current()], keyword);
-    const warning = keyword && !data.matchingThreads ? "\u672A\u627E\u5230\u76F8\u5173\u8BA8\u8BBA\uFF0C\u8BED\u6C14\u6837\u672C\u4E0D\u80FD\u4F5C\u4E3A\u8BDD\u9898\u4F9D\u636E" : void 0;
-    return { bar: name, cached: false, stats: stats2, incomplete, warning, ...data };
+    const data = describe([...received, ...current()], query, scores);
+    const warning = keyword && !data.matchingThreads ? data.related.length ? "\u4EC5\u627E\u5230\u5019\u9009\u539F\u6587\uFF0C\u6838\u5BF9\u662F\u5426\u540C\u4E00\u8BDD\u9898\u540E\u518D\u5F15\u7528" : "\u672A\u627E\u5230\u76F8\u5173\u8BA8\u8BBA\uFF0C\u8BED\u6C14\u6837\u672C\u4E0D\u80FD\u4F5C\u4E3A\u8BDD\u9898\u4F9D\u636E" : void 0;
+    return { bar: name, cached: false, stats: stats2, incomplete, warning, semantic, ...data };
   }
   return { lookup, remember, collect, stats, clear, remove, openFolder, revision: () => generation };
 }
@@ -678,7 +831,8 @@ function voice(settings) {
     settings.autoLearn ? "\u9047\u5230\u65B0\u8BDD\u9898\u6216\u8FFD\u95EE\u65B0\u65B9\u9762\uFF0C\u8C03\u7528\u4E00\u6B21 tieba_context \u68C0\u7D22\u6765\u6E90\u8D34\u5427\u77E5\u8BC6\u5E93\u3002topic \u4F20\u5B9E\u4F53\u548C\u5177\u4F53\u65B9\u9762\uFF0C\u8FFD\u95EE\u8981\u8865\u5168\u4E0A\u6587\u5B9E\u4F53\u3002\u95EE\u6700\u65B0\u60C5\u51B5\u6216\u8981\u6C42\u518D\u91C7\u96C6\u65F6\u4F20 refresh=true\u3002\u4EC5\u5B66\u8BED\u6C14\u65F6\u7701\u7565 topic\u3002\u7EAF\u5BD2\u6684\u3001\u7F16\u7A0B\u6216\u7528\u6237\u7981\u6B62\u8054\u7F51\u65F6\u4E0D\u8981\u8C03\u7528\u3002" : "\u4E0D\u8981\u4E3B\u52A8\u68C0\u7D22\u8D34\u5427\u3002\u53EA\u6709\u7528\u6237\u660E\u786E\u8981\u6C42\u8BFB\u53D6\u6216\u5B66\u4E60\u65F6\u624D\u8C03\u7528\u3002",
     "\u53EA\u7528\u5F53\u524D\u5BF9\u8BDD\u548C\u6307\u5B9A\u8D34\u5427\u7684\u771F\u5B9E\u8BED\u6599\u3002\u9010\u6761\u770B answers \u7684 title\u3001prompt \u548C reply\uFF0C\u8FA8\u522B\u53CD\u4E32\u3001\u8FFD\u95EE\u548C\u56DE\u7B54\u3002\u4EC5\u4ECE\u771F\u6B63\u56DE\u7B54\u7528\u6237\u95EE\u9898\u7684 reply \u91CC\u53D6\u89C2\u70B9\uFF0C\u6CBF\u7528\u5B83\u7684\u63AA\u8F9E\u548C\u8282\u594F\uFF0C\u7528\u81EA\u5DF1\u7684\u8BDD\u63A5\u4E0B\u53BB\u3002\u53EF\u4EE5\u878D\u5408\u76F8\u5BB9\u7684\u7EC6\u8282\uFF0C\u5206\u6B67\u4E0D\u7528\u6298\u4E2D\u3002",
     "\u53EA\u56DE\u7528\u6237\u8FD9\u53E5\u8BDD\u3002\u4E0D\u8981\u5047\u8BBE\u7528\u6237\u89C1\u8FC7\u68C0\u7D22\u7ED3\u679C\uFF0C\u4E0D\u8981\u51ED\u7A7A\u8BF4\u201C\u90A3\u5E16\u5B50\u201D\uFF0C\u4E0D\u64AD\u62A5\u8FC7\u7A0B\u3001\u4E0D\u603B\u7ED3\u5E16\u5B50\u3001\u4E0D\u786C\u585E\u6897\u3001\u4E0D\u7F16\u7ECF\u5386\u3002\u77ED\u8FFD\u95EE\u53EA\u63A5\u65B0\u589E\u7684\u90A3\u4E00\u70B9\u3002",
-    "\u6CA1\u6709\u53EF\u7528\u56DE\u7B54\u65F6\uFF0CstyleExamples \u53EA\u53C2\u8003\u63A5\u8BDD\u8282\u594F\u3002\u4EC5\u6839\u636E\u7528\u6237\u7ED9\u7684\u4FE1\u606F\u63A5\u8BDD\uFF0C\u7F3A\u5173\u952E\u6761\u4EF6\u5C31\u7B80\u77ED\u8FFD\u95EE\uFF0C\u4E0D\u865A\u6784\u89C2\u70B9\u3001\u6570\u5B57\u6216\u5168\u5427\u5171\u8BC6\uFF0C\u4E0D\u53BB\u5176\u4ED6\u7F51\u7AD9\u8865\u7B54\u6848\u3002"
+    "\u68C0\u7D22\u65F6\u7528 utterance \u4F20\u7528\u6237\u672C\u8F6E\u539F\u8BDD\uFF0C\u6709\u522B\u79F0\u6216\u53E3\u8BED\u8BF4\u6CD5\u65F6\u5728\u540C\u4E00\u6B21\u8C03\u7528\u91CC\u7528 variants \u7ED9\u51FA\u7B49\u4E49\u77ED\u8BED\u3002\u7ED3\u5408 opening \u770B\u4E3B\u697C\u3002related \u542B\u8BED\u4E49\u8FD1\u4F3C\u7684\u5019\u9009\uFF0C\u6838\u5BF9\u4E3B\u4F53\u548C\u4E8B\u4EF6\u90FD\u4E00\u81F4\u518D\u7528\uFF0C\u533A\u5206\u697C\u4E3B\u539F\u8BDD\u4E0E\u697C\u4E0B\u7684\u53CD\u5E94\u3002styleExamples \u53EA\u5B66\u63A5\u8BDD\u65B9\u5F0F\uFF0C\u4E0D\u501F\u7528\u91CC\u9762\u7684\u4E8B\u5B9E\u548C\u7ACB\u573A\u3002",
+    "\u95EE\u201C\u5982\u4F55\u8BC4\u4EF7\u201D\u5C31\u6311\u4E00\u4E2A\u5177\u4F53\u7EC6\u8282\u63A5\u8BDD\uFF0C\u50CF\u697C\u4E0B\u968F\u624B\u56DE\u4E00\u53E5\u3002\u522B\u590D\u8FF0\u95EE\u9898\u518D\u52A0\u8868\u60C5\uFF0C\u522B\u628A\u522B\u4EBA\u7684\u6253\u5206\u9898\u5F53\u6210\u7528\u6237\u7684\u95EE\u9898\u3002\u6CA1\u6709\u53EF\u7528\u56DE\u7B54\u4E5F\u80FD\u63A5\u7528\u6237\u521A\u7ED9\u7684\u7EC6\u8282\uFF0C\u4E0D\u76D8\u95EE\u80CC\u666F\uFF0C\u4E0D\u7F16\u539F\u56E0\u3001\u6570\u5B57\u6216\u5168\u5427\u5171\u8BC6\uFF0C\u4E0D\u53BB\u5176\u4ED6\u7F51\u7AD9\u8865\u7B54\u6848\u3002"
   ].join("\n");
 }
 
@@ -812,12 +966,14 @@ function apply(ctx, config) {
     },
     parameters: {
       bar: { type: "string", description: "\u7528\u6237\u6307\u5B9A\u7684\u5427\u540D\uFF0C\u7701\u7565\u65F6\u4F7F\u7528\u8BBE\u7F6E\u4E2D\u7684\u4EBA\u683C\u6765\u6E90\u8D34\u5427" },
-      topic: { type: "string", description: "\u53EA\u4F20\u4E3B\u9898\u5B9E\u4F53\u53CA\u5177\u4F53\u65B9\u9762\u3002\u5982\u4F55\u8BC4\u4EF7\u9E23\u6F6E\u2192\u9E23\u6F6E\uFF0C\u9E23\u6F6E\u6D41\u6C34\u4E0B\u6ED1\u2192\u9E23\u6F6E \u6D41\u6C34\u3002\u4E0D\u8981\u52A0\u5165\u201C\u8BC4\u4EF7\u201D\u7B49\u95EE\u53E5\u7528\u8BCD\u3002" },
+      topic: { type: "string", description: "\u7528\u7A7A\u683C\u5206\u9694\u539F\u8BDD\u4E2D\u7684\u4E3B\u4F53\u3001\u4E8B\u4EF6\u548C\u5173\u952E\u7EC6\u8282\uFF0C\u4FDD\u7559\u6570\u5B57\u548C\u4E13\u540D\u3002" },
+      utterance: { type: "string", description: "\u4FDD\u7559\u7528\u6237\u672C\u8F6E\u7684\u539F\u8BDD\u548C\u8BED\u6C14\uFF0C\u7528\u4E8E\u5339\u914D\u76F8\u4F3C\u5BF9\u8BDD\u573A\u666F\u3002" },
+      variants: { type: "array", items: { type: "string" }, description: "\u6700\u591A\u4E09\u79CD\u7B49\u4E49\u68C0\u7D22\u5199\u6CD5\uFF0C\u6BCF\u6761\u90FD\u4FDD\u7559\u4E3B\u4F53\u548C\u6240\u95EE\u65B9\u9762\uFF0C\u53EF\u7528\u7B80\u79F0\u3001\u53E3\u8BED\u6216\u539F\u8BDD\u4E2D\u7684\u8BCD\u6839\u3002\u4E0D\u8981\u731C\u6D4B\u65B0\u4E8B\u5B9E\u3002" },
       refresh: { type: "boolean", description: "Sample more threads on explicit request" }
     },
     timeoutMs: 12e4,
     output,
-    execute: (args) => result(currentSession().corpus.lookup(args.bar ?? personality().forum, args.topic, args.refresh))
+    execute: (args) => result(currentSession().corpus.lookup(args.bar ?? personality().forum, args.topic, args.refresh, args.variants, args.utterance))
   }));
   ctx.tools.register(defineTool({
     name: "tieba_search",
