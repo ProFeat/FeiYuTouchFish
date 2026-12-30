@@ -79,7 +79,7 @@ function exchanges(item: Sample, matches: (text: string) => boolean) {
 }
 
 function collectAnswers(samples: Sample[], matches: (text: string) => boolean) {
-  type Answer = Omit<Sample, 'turns'> & { floor: number, prompt: string, reply: string }
+  type Answer = Omit<Sample, 'turns'> & { floor: number, prompt: string, reply: string, matchScope: 'reply' | 'context' | 'combined' }
   const candidates: { score: number, answer: Answer }[] = []
   const relevant: Sample[] = []
   for (const item of samples) {
@@ -93,14 +93,15 @@ function collectAnswers(samples: Sample[], matches: (text: string) => boolean) {
       const nested = replies.filter(reply => matches(`${context} ${reply}`))
       if (!direct && !nested.length) continue
       turns.push({ floor, text, replies: nested })
-      const add = (prompt: string, reply: string) => {
+      const add = (prompt: string, reply: string, background: string) => {
+        const matchScope = matches(reply) ? 'reply' : matches(background) ? 'context' : 'combined'
         const question = /[?？]$|第几|多少|怎么|如何|[吗么]$/u.test(expression(reply))
-        const score = (matches(reply) ? 4 : matches(`${prompt} ${reply}`) ? 2 : 0)
+        const score = (matchScope === 'reply' ? 4 : matches(`${prompt} ${reply}`) ? 2 : 0)
           + Number(prompt !== title) + Number(matches(title)) - Number(question) * 3
-        candidates.push({ score, answer: { title, url, collectedAt, floor, prompt, reply, ...(opening && { opening }) } })
+        candidates.push({ score, answer: { title, url, collectedAt, floor, prompt, reply, matchScope, ...(opening && { opening }) } })
       }
-      if (direct) add(title, text)
-      for (const reply of nested) add(text, reply)
+      if (direct) add(title, text, subject)
+      for (const reply of nested) add(text, reply, context)
     }
     if (turns.length) relevant.push({ ...item, turns })
   }

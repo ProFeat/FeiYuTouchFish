@@ -219,6 +219,20 @@ test('forum lookup preserves names and directions unless an explicit variant is 
   assert.deepEqual(expanded.answers.map(item => item.url), ['up'])
 })
 
+test('match scope identifies where the words matched without imposing an answer format', async context => {
+  fixture(context)
+  const corpus = createCorpus({ list: async () => [] }, secret)
+  for (const [topic, title, reply, scope] of [
+    ['RTX5090 功耗', 'RTX5090 功耗多少？', '575W', 'context'],
+    ['老库', '这次更新', '老库这回听劝了？', 'reply'],
+    ['鸣潮 排名', '鸣潮', '排名比昨天低', 'combined'],
+  ]) {
+    corpus.remember('test', title, topic, [{ floor: 2, text: reply }])
+    const result = await corpus.lookup('test', topic)
+    assert.deepEqual(result.answers.map(answer => [answer.reply, answer.matchScope]), [[reply, scope]])
+  }
+})
+
 test('topic chat separates extra style samples from evidence and reuses the cache', async context => {
   const { tools, run, chat, settings, paths } = fixture(context)
   settings.autoLearn = true
@@ -232,6 +246,11 @@ test('topic chat separates extra style samples from evidence and reuses the cach
   assert.equal(tools.get('tieba_context').output.render({}, 'sample')[0].text, 'sample')
   const guide = tools.get('tieba_context').guidance.text(['tieba_context'])
   assert.match(guide, /禁止轮询/)
+  assert.doesNotMatch(guide, /空结果也直接接话/)
+  assert.match(guide, /别称分开放进 variants/)
+  assert.match(guide, /matchScope.*reply.*context.*combined/)
+  assert.match(guide, /answers 为空或答非所问/)
+  assert.match(guide, /查证后仍按约定语气和长度回答/)
   assert.match(guide, /仅从真正回答用户问题的 reply 里取观点/)
   assert.match(guide, /不要假设用户见过检索结果/)
   assert.deepEqual(paths, [...Array(7).fill('/c/f/frs/page'), '/c/f/pb/page', '/c/f/pb/floor', '/c/f/pb/page', '/c/f/pb/floor'])
@@ -269,6 +288,7 @@ test('explicit topic qualifiers separate similar discussions and retain the pare
   assert.ok(data.answers.every(answer => answer.url.endsWith('/11')))
   assert.equal(data.answers[0].reply, '才第一天啊')
   assert.equal(data.answers[0].prompt, '开池第几天了 [呵呵]')
+  assert.equal(data.answers[0].matchScope, 'context')
   settings.bduss = undefined
   assert.deepEqual((await chat({ topic: '鸣潮 流水' })).answers, [])
   settings.bduss = secret
